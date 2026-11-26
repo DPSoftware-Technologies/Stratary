@@ -15,6 +15,8 @@
 #include "scene/TemplatePool.h"
 #include "ui/UISystem.h"
 #include "xr/XRSystem.h"
+#include "xr/XRComponents.h"
+#include "scene/SceneFile.h"
 #include "net/NetSession.h"
 #include "stream/StreamHost.h"
 #include "version.h"   // generated: ST_APP_VERSION
@@ -437,7 +439,9 @@ void st::App::Initialize() {
                 case st::DayNightMode::Create: st::DayNight::Get().Create(wi::scene::GetScene()); break;
                 case st::DayNightMode::Off:    break;
             }
+            st::xr::MigrateXRComponents(wi::scene::GetScene());
             OnSceneLoaded(name);
+            RecordPlayBaseline();
         },
         [this](const std::string& name) {
             OnSceneUnloaded(name);
@@ -655,6 +659,12 @@ bool st::App::SplashWorldReady(std::string& status) {
     return true;
 }
 
+void st::App::RecordPlayBaseline() {
+    std::vector<wi::ecs::Entity> all;
+    st::GatherSceneEntities(wi::scene::GetScene(), all);
+    playBaseline_ = std::unordered_set<wi::ecs::Entity>(all.begin(), all.end());
+}
+
 void st::App::ApplyPlayModeTransition() {
     // Applied here, between frames: no ImGui window is mid-draw over the entity list and
     // no scene update is running, so whole entities can come and go.
@@ -666,7 +676,18 @@ void st::App::ApplyPlayModeTransition() {
         case st::PlayControl::Transition::EnterPlay:
             playDayTime_ = st::DayNight::Get().Time();
             playSnapshot_.Capture(scene);
+            RecordPlayBaseline();
             break;
+        case st::PlayControl::Transition::EnterEditKeep: {
+            // The day keeps the time it reached, too.
+            std::unordered_set<wi::ecs::Entity> keep = playBaseline_;
+            editor_.CollectPlayCreated(keep);
+            st::KeepPlayState(scene, keep);
+            playSnapshot_.Clear();
+            st::TemplatePools::Get().ForgetInstances();
+            st::ScriptSystem::Get().Shutdown();
+            break;
+        }
         case st::PlayControl::Transition::EnterEdit:
         case st::PlayControl::Transition::Restart: {
             const bool restart = !play.IsEditing(); // a Restart leaves the mode at Play
@@ -874,6 +895,9 @@ void st::App::Render() {
         // Game UI onto the path's final image, so the HUD is in the fullscreen frame, the
         //	editor's Game Viewport and every screenshot alike.
         st::render::Renderer& r = st::render::Get();
+        // Extensions' overlays (cockpit HUDs) first, so the game UI draws over them.
+        if (const st::render::TextureObject* image = r.GameImage())
+            st::appsystems::RenderOverlayAll(r.UI(), *image, wi::scene::GetCamera());
         st::ui::UISystem::Get().Render(wi::scene::GetScene(), r.UI(), r.GameImage());
     }
 

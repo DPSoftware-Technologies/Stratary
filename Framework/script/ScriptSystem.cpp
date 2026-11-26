@@ -1,4 +1,5 @@
 #include "script/ScriptSystem.h"
+#include "script/InputBindings.h"
 
 #include "io/asset/AssetSystem.h"
 #include "io/asset/StHash.h"
@@ -128,6 +129,7 @@ void ScriptSystem::Update (float sceneDt) {
 
 void ScriptSystem::Shutdown () {
     if (!vm_) return;
+    st::script::ResetInputBindings();   // what scripts bound goes with them
     tb::Destroy(vm_);
     vm_ = nullptr;
     ++generation_;

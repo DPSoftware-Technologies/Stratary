@@ -23,6 +23,9 @@
     #include <fcntl.h>
     #include <unistd.h>
 #endif
+#if defined(__ANDROID__)
+    #include "../ApkFiles.h"
+#endif
 
 namespace st::asset {
 
@@ -106,6 +109,20 @@ bool AssetPack::MapFile (const std::string& path, Mapping& out, std::string* err
 #else
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
+#if defined(__ANDROID__)
+        // Not on disk: the package may be inside the APK (stored uncompressed, so this
+        // is a mapping of the APK, not a copy). Marked by view != nullptr - a disk
+        // mapping on this platform never sets it.
+        st::apk::View apkView;
+        if (st::apk::Open(path, apkView) && apkView.size > 0) {
+            out.handle = nullptr;
+            out.view   = apkView.handle;
+            out.data   = apkView.data;
+            out.size   = apkView.size;
+            return true;
+        }
+        st::apk::Close(apkView);
+#endif
         SetError(error, "cannot open " + path);
         return false;
     }
@@ -136,6 +153,17 @@ void AssetPack::UnmapFile (Mapping& m) {
     if (m.view)   CloseHandle(static_cast<HANDLE>(m.view));
     if (m.handle) CloseHandle(static_cast<HANDLE>(m.handle));
 #else
+#if defined(__ANDROID__)
+    if (m.view != nullptr) {   // mapped out of the APK (see MapFile)
+        st::apk::View apkView;
+        apkView.data   = m.data;
+        apkView.size   = m.size;
+        apkView.handle = m.view;
+        st::apk::Close(apkView);
+        m = Mapping{};
+        return;
+    }
+#endif
     ::munmap(const_cast<void*>(m.data), static_cast<size_t>(m.size));
     ::close(static_cast<int>(reinterpret_cast<intptr_t>(m.handle)));
 #endif

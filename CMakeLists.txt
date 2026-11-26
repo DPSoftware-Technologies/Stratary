@@ -416,6 +416,10 @@ endif()
 # Absent: Framework/net compiles to a stub and --server / --connect report it. MULTIPLAYER.md.
 if (WIN32)
     set(_gns_default "${SIMTARY_DEPS_DIR}/gns-install")         # tools/build_gns.ps1
+elseif (ANDROID)
+    # No Android build of GNS yet: the x86-64 Linux one cannot link into an arm64
+    # libmain.so. Multiplayer falls back to the TCP transport (or the stub).
+    set(_gns_default "${SIMTARY_DEPS_DIR}/gns-install-android")
 else()
     set(_gns_default "${SIMTARY_DEPS_DIR}/gns-install-linux")   # tools/build_gns.sh, in the build chroot
 endif()
@@ -781,6 +785,12 @@ foreach (_t freetype rmlui_core rmlui_debugger)
         set_target_properties(${_t} PROPERTIES FOLDER "Simtary/ThirdParty")
     endif()
 endforeach()
+# RmlUi's vendored itlib::flat_map::at() throws. MSVC with /EHsc- only warns about that;
+# clang with -fno-exceptions (Android, Linux) refuses to compile it. PUBLIC because the
+# framework includes the same header with exceptions off.
+if (TARGET rmlui_core)
+    target_compile_definitions(rmlui_core PUBLIC ITLIB_FLAT_MAP_NO_THROW)
+endif()
 
 # Crash reporter GUI (separate process, shown after a crash)
 # One reporter binary serves every project; simtary_add_app() copies it next to

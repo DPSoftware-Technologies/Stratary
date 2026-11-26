@@ -38,6 +38,11 @@ void PlayControl::Stop () {
     pending_ = Transition::EnterEdit;
 }
 
+void PlayControl::StopAndKeep () {
+    if (editing_) return;
+    pending_ = Transition::EnterEditKeep;
+}
+
 PlayControl::Transition PlayControl::ConsumeTransition () {
     const Transition t = pending_;
     pending_ = Transition::None;
@@ -45,7 +50,7 @@ PlayControl::Transition PlayControl::ConsumeTransition () {
         editing_     = false;
         sceneTime_   = 0.0;
         sceneFrames_ = 0;
-    } else if (t == Transition::EnterEdit) {
+    } else if (t == Transition::EnterEdit || t == Transition::EnterEditKeep) {
         editing_   = true;
         stepsLeft_ = 0;
         if (state_ == PlayState::Paused) state_ = lastPlay_; // a Stop ends the pause too
@@ -135,7 +140,7 @@ void PlayControl::GUI (bool compact) {
     else          ImGui::TextColored(ImVec4(1.0f, 0.62f, 0.2f, 1.0f), "PLAY");
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip(editing_ ? "Edit mode: the scene is drawn but nothing runs.\nPlay (F5) snapshots it and starts it."
-                                   : "Play mode: changes made now are thrown away by Stop (F5).");
+                                   : "Play mode: Stop (F5) throws changes away, Save State keeps them.");
     ImGui::SameLine();
 
     const bool playing = !editing_ && state_ == PlayState::Playing;
@@ -150,6 +155,15 @@ void PlayControl::GUI (bool compact) {
     ImGui::EndDisabled();
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         ImGui::SetTooltip("Back to Edit mode. Everything that changed while playing is put back.");
+
+    ImGui::SameLine();
+    ImGui::BeginDisabled(editing_);
+    if (button("Save State")) StopAndKeep();
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+        ImGui::SetTooltip("Stop, but KEEP what changed while playing: positions, settings, deletions,\n"
+                          "objects you created. Objects the game spawned are removed.\n"
+                          "Nothing is written to disk until you save (Ctrl+S).");
 
     ImGui::SameLine();
     const bool noPhysics = !editing_ && state_ == PlayState::PlayingNoPhysics;

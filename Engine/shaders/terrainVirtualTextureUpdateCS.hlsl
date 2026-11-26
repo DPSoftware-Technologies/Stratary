@@ -66,7 +66,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 	Texture2DArray blendmap = bindless_textures2DArray[descriptor_index(push.blendmap_texture)];
 	ByteAddressBuffer blendmap_buffer = bindless_buffers[descriptor_index(push.blendmap_buffer)];
 	
-#if defined(UPDATE_BASECOLORMAP) || defined(UPDATE_EMISSIVEMAP)
+#if defined(SIMTARY_MOBILE)
+	// SIMTARY: phones sample no BC - the atlas is linear RGBA8 written texel by texel
+	//	(wiTerrain.cpp SIMTARY_TERRAIN_VT_UNCOMPRESSED).
+	RWTexture2D<float4> output = bindless_rwtextures[descriptor_index(push.output_texture)];
+#elif defined(UPDATE_BASECOLORMAP) || defined(UPDATE_EMISSIVEMAP)
 	RWTexture2D<uint2> output = bindless_rwtextures_uint2[descriptor_index(push.output_texture)];
 #else
 	RWTexture2D<uint4> output = bindless_rwtextures_uint4[descriptor_index(push.output_texture)];
@@ -180,7 +184,11 @@ void main(uint3 DTid : SV_DispatchThreadID)
 		//	so a hillside is not one even repeat even where the anti-tiling blend agrees.
 		const float macro = noise_gradient_3D(float3(world * 1.1, 2.5)) * 0.65 + noise_gradient_3D(float3(world * 3.3, 7.5)) * 0.35;
 		total_color.rgb *= (half)lerp(0.85, 1.12, saturate(macro * 0.5 + 0.5));
+#ifdef SIMTARY_MOBILE
+		block_rgb[idx] = total_color.rgb; // linear UNORM atlas, no sRGB view
+#else
 		block_rgb[idx] = ApplySRGBCurve_Fast(total_color.rgb);
+#endif
 #endif // UPDATE_BASECOLORMAP
 
 #ifdef UPDATE_NORMALMAP
@@ -194,11 +202,30 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #endif // UPDATE_SURFACEMAP
 
 #ifdef UPDATE_EMISSIVEMAP
+#ifdef SIMTARY_MOBILE
+		block_rgb[idx] = total_color.rgb;
+#else
 		block_rgb[idx] = ApplySRGBCurve_Fast(total_color.rgb);
+#endif
 #endif // UPDATE_EMISSIVEMAP
 	}
 
 	const uint2 write_coord = push.write_offset + DTid.xy;
+
+#ifdef SIMTARY_MOBILE
+	// write_offset is in 4x4 blocks (the desktop raw-block texture's units): texel = block * 4.
+	for (uint t = 0; t < 16; ++t)
+	{
+		const uint2 texel = write_coord * 4 + block_offsets[t];
+#if defined(UPDATE_BASECOLORMAP) || defined(UPDATE_EMISSIVEMAP)
+		output[texel] = float4(block_rgb[t], 1);
+#elif defined(UPDATE_NORMALMAP)
+		output[texel] = float4(block_x[t], block_y[t], 1, 1);
+#elif defined(UPDATE_SURFACEMAP)
+		output[texel] = float4(block_rgb[t], block_a[t]);
+#endif
+	}
+#else
 
 #ifdef UPDATE_BASECOLORMAP
 	output[write_coord] = CompressBC1Block(block_rgb);
@@ -215,5 +242,6 @@ void main(uint3 DTid : SV_DispatchThreadID)
 #ifdef UPDATE_EMISSIVEMAP
 	output[write_coord] = CompressBC1Block(block_rgb);
 #endif // UPDATE_EMISSIVEMAP
+#endif // SIMTARY_MOBILE
 }
 

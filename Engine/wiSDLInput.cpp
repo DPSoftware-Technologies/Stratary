@@ -79,6 +79,13 @@ namespace wi::input::sdlinput
 
         Internal_ControllerState& controller = controllers[slot];
         controller = Internal_ControllerState();
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+        // SIMTARY: motion sensors are off until asked for (they cost USB/Bluetooth bandwidth).
+        if (SDL_GameControllerHasSensor(gc, SDL_SENSOR_GYRO))
+            SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_GYRO, SDL_TRUE);
+        if (SDL_GameControllerHasSensor(gc, SDL_SENSOR_ACCEL))
+            SDL_GameControllerSetSensorEnabled(gc, SDL_SENSOR_ACCEL, SDL_TRUE);
+#endif
         controller.controller  = gc;
         controller.portID      = joystick_index;
         controller.internalID  = iid;
@@ -271,16 +278,14 @@ namespace wi::input::sdlinput
                 case SDL_FINGERDOWN:
                 case SDL_FINGERUP:
                 case SDL_FINGERMOTION:
-                    wi::backlog::post("finger!");
-                    break;
+                    break; // SIMTARY: was a "finger!" backlog line per touch event
 
 
                     // Gesture events
                 case SDL_DOLLARGESTURE:
                 case SDL_DOLLARRECORD:
                 case SDL_MULTIGESTURE:
-                    wi::backlog::post("gesture!");
-                    break;
+                    break; // SIMTARY: was a "gesture!" backlog line per event
                 default:
                     break;
             }
@@ -299,6 +304,17 @@ namespace wi::input::sdlinput
             state.thumbstick_R = wi::input::ApplyStickDeadzone(state.thumbstick_R_raw);
             state.trigger_L    = wi::input::ApplyTriggerDeadzone(state.trigger_L_raw);
             state.trigger_R    = wi::input::ApplyTriggerDeadzone(state.trigger_R_raw);
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+            // SIMTARY: latest motion sample (polled - the sensor events arrive at up to 1 kHz).
+            float g[3] = {}, a[3] = {};
+            state.has_motion =
+                SDL_GameControllerIsSensorEnabled(controller.controller, SDL_SENSOR_GYRO) &&
+                SDL_GameControllerGetSensorData(controller.controller, SDL_SENSOR_GYRO, g, 3) == 0;
+            if (SDL_GameControllerIsSensorEnabled(controller.controller, SDL_SENSOR_ACCEL))
+                SDL_GameControllerGetSensorData(controller.controller, SDL_SENSOR_ACCEL, a, 3);
+            state.gyro  = XMFLOAT3(g[0], g[1], g[2]);
+            state.accel = XMFLOAT3(a[0], a[1], a[2]);
+#endif
         }
 
         //Update rumble every call
@@ -431,7 +447,11 @@ namespace wi::input::sdlinput
             case SDL_CONTROLLER_BUTTON_RIGHTSTICK: btnenum = wi::input::GAMEPAD_BUTTON_8; break;
             case SDL_CONTROLLER_BUTTON_BACK: btnenum = wi::input::GAMEPAD_BUTTON_9; break;
             case SDL_CONTROLLER_BUTTON_START: btnenum = wi::input::GAMEPAD_BUTTON_10; break;
-            default: assert(0); return;
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+            // SIMTARY: the DualSense / DS4 touchpad click (Wicked's PLAYSTATION_TOUCHPAD).
+            case SDL_CONTROLLER_BUTTON_TOUCHPAD: btnenum = wi::input::GAMEPAD_BUTTON_14; break;
+#endif
+            default: return;   // guide, paddles, misc: not mapped (was assert(0) - a DualSense touchpad hit it)
         }
         btnenum = 1 << (btnenum - wi::input::GAMEPAD_RANGE_START - 1);
         if(pressed){

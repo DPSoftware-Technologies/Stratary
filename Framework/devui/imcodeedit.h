@@ -119,6 +119,9 @@ private:
     void DrawCompletion (const ImVec2& cursorScreen, float lineHeight);
     std::string WordBeforeCursor (std::string* owner) const;
     std::string TypeOfVariable (const std::string& name) const;
+    // The class of "self.transform": the variable's (or class's) type, then each following
+    // name's property type. Empty when any step is unknown.
+    std::string TypeOfChain (const std::string& chain) const;
 
     // layout helpers
     float TextWidth (const std::string& line, int fromCol, int toCol) const;

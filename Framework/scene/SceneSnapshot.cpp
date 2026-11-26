@@ -37,15 +37,8 @@ void ClearEntityComponents (Scene& scene, Entity e) {
             kv.second.component_manager->Remove(e);
 }
 
-} // namespace
-
-void SceneSnapshot::Clear () {
-    entries_.clear();
-    valid_ = false;
-    bytes_ = 0;
-}
-
-void SceneSnapshot::GatherExcluded (Scene& scene, std::unordered_set<Entity>& out) const {
+// Terrain: left out of both Stop and Save State (see the header).
+void GatherExcluded (Scene& scene, std::unordered_set<Entity>& out) {
     for (size_t i = 0; i < scene.terrains.GetCount(); ++i) {
         const Entity terrain = scene.terrains.GetEntity(i);
         out.insert(terrain);
@@ -58,6 +51,14 @@ void SceneSnapshot::GatherExcluded (Scene& scene, std::unordered_set<Entity>& ou
                 out.insert(e);
         }
     }
+}
+
+} // namespace
+
+void SceneSnapshot::Clear () {
+    entries_.clear();
+    valid_ = false;
+    bytes_ = 0;
 }
 
 void SceneSnapshot::Capture (Scene& scene) {
@@ -134,6 +135,33 @@ SceneSnapshot::RestoreReport SceneSnapshot::Restore (Scene& scene) {
                       std::to_string(r.removed) + " made-in-play, " + std::to_string(r.unchanged) +
                       " untouched, in " + std::to_string((int)timer.elapsed_milliseconds()) + " ms");
     return r;
+}
+
+uint32_t KeepPlayState (Scene& scene, const std::unordered_set<Entity>& keep) {
+    scene.nativeComponents.Clear();
+
+    std::unordered_set<Entity> excluded;
+    GatherExcluded(scene, excluded);
+    std::vector<Entity> now;
+    GatherSceneEntities(scene, now);
+    uint32_t removed = 0;
+    for (Entity e : now) {
+        if (keep.count(e) || excluded.count(e)) continue;
+        scene.Entity_Remove(e, false);
+        ++removed;
+    }
+
+    // Not ResetPhysicsObjects: that sends every body back to where it was CREATED.
+    for (size_t i = 0; i < scene.constraints.GetCount(); ++i)
+        scene.constraints[i].physicsobject = {};
+    for (size_t i = 0; i < scene.humanoids.GetCount(); ++i)
+        scene.humanoids[i].ragdoll = {};
+    for (size_t i = 0; i < scene.rigidbodies.GetCount(); ++i)
+        if (!excluded.count(scene.rigidbodies.GetEntity(i)))
+            scene.rigidbodies[i].physicsobject = {};
+
+    wi::backlog::post("PlayMode: state kept, removed " + std::to_string(removed) + " game-spawned entities");
+    return removed;
 }
 
 void StepSceneFrozen (Scene& scene, const CameraComponent& camera) {

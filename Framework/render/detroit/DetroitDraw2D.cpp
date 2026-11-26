@@ -292,6 +292,38 @@ void Draw2DImpl::DrawGeometry (const GeometryObject& geometry, const TextureObje
     device->DrawIndexed(geo.count, 0, 0, cmd_);
 }
 
+void Draw2DImpl::DrawTriangles (const Vertex2D* vertices, size_t vertexCount, const int* indices,
+                                size_t indexCount, const TextureObject* texture, const XMFLOAT4X4& toTarget) {
+    if (!open_ || !GeometryReady() || vertices == nullptr || indices == nullptr || vertexCount == 0 || indexCount == 0) return;
+    GraphicsDevice* device = GetDevice();
+    // Per-frame upload memory (a ring the device recycles): nothing is created or freed.
+    GraphicsDevice::GPUAllocation vb = device->AllocateGPU(vertexCount * sizeof(Vertex2D), cmd_);
+    GraphicsDevice::GPUAllocation ib = device->AllocateGPU(indexCount * sizeof(int), cmd_);
+    if (!vb.IsValid() || !ib.IsValid()) return;
+    std::memcpy(vb.data, vertices, vertexCount * sizeof(Vertex2D));
+    std::memcpy(ib.data, indices, indexCount * sizeof(int));
+    if (!geometryBound_) {
+        Viewport vp;
+        vp.width = (float)size_.x;
+        vp.height = (float)size_.y;
+        device->BindViewports(1, &vp, cmd_);
+        device->BindPipelineState(&pso_, cmd_);
+        device->BindSampler(&sampler_, 0, cmd_);
+        geometryBound_ = true;
+    }
+    GeometryConstants c;
+    XMStoreFloat4x4(&c.transform, XMLoadFloat4x4(&toTarget) * proj_);
+    c.flags = XMFLOAT4(texture && !texture->premultiplied ? 1.0f : 0.0f, 0, 0, 0);
+    device->BindDynamicConstantBuffer(c, 0, cmd_);
+    const GPUBuffer* vbs[] = { &vb.buffer };
+    const uint32_t strides[] = { sizeof(Vertex2D) };
+    const uint64_t offsets[] = { vb.offset };
+    device->BindVertexBuffers(vbs, 0, 1, strides, offsets, cmd_);
+    device->BindIndexBuffer(&ib.buffer, IndexBufferFormat::UINT32, ib.offset, cmd_);
+    device->BindResource(texture ? &Native(*texture) : &white_, 0, cmd_);
+    device->DrawIndexed((uint32_t)indexCount, 0, 0, cmd_);
+}
+
 void Draw2DImpl::Shutdown () {
     pso_ = {};
     vs_ = {};

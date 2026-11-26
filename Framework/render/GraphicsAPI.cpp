@@ -192,6 +192,12 @@ std::unique_ptr<wi::graphics::GraphicsDevice> CreateGraphicsDevice(
     if (device != nullptr) {
         g_active = api;
         wilog("Graphics: %s on %s", GraphicsAPIName(api), device->GetAdapterName().c_str());
+        // What decides the mobile fallbacks (BC decode, terrain virtual texture path).
+        using wi::graphics::GraphicsDeviceCapability;
+        wilog("Graphics caps: BC %d, sparse texture2D %d, sparse null mapping %d",
+              device->CheckCapability(GraphicsDeviceCapability::TEXTURE_COMPRESSION_BC) ? 1 : 0,
+              device->CheckCapability(GraphicsDeviceCapability::SPARSE_TEXTURE2D) ? 1 : 0,
+              device->CheckCapability(GraphicsDeviceCapability::SPARSE_NULL_MAPPING) ? 1 : 0);
     }
     return device;
 }

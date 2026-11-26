@@ -80,8 +80,22 @@ namespace st::texfallback
 		if (target == source || initial_data == nullptr || desc.depth > 1)
 			return false;
 
-		const uint32_t mips = GetMipCount(desc);
+		const uint32_t sourceMips = GetMipCount(desc);
 		const uint32_t slices = std::max(1u, desc.array_size);
+
+		// Decoded texels are 4-8x the size of the blocks they came from, and on a phone that
+		// is the memory budget. Drop the top mips until the texture fits kMaxDecodedSize -
+		// a 4096 BC1 map is 85 MB as RGBA8 with mips, 5.6 MB at 1024. Only when the source
+		// carries those smaller mips; the image just samples a lower level.
+#ifdef __ANDROID__
+		constexpr uint32_t kMaxDecodedSize = 1024;
+#else
+		constexpr uint32_t kMaxDecodedSize = 0xFFFFFFFFu;
+#endif
+		uint32_t skip = 0;
+		while (skip + 1 < sourceMips && std::max(desc.width >> skip, desc.height >> skip) > kMaxDecodedSize)
+			++skip;
+		const uint32_t mips = sourceMips - skip;
 		const uint32_t blockBytes = GetFormatStride(source); // bytes per 4x4 block
 		const uint32_t pixelBytes = GetFormatStride(target);
 
@@ -91,16 +105,17 @@ namespace st::texfallback
 		{
 			for (uint32_t mip = 0; mip < mips; ++mip)
 			{
-				const uint32_t index = slice * mips + mip; // ComputeSubresource order
-				const uint32_t w = std::max(1u, desc.width >> mip);
-				const uint32_t h = std::max(1u, desc.height >> mip);
+				const uint32_t index = slice * mips + mip;                       // decoded (ComputeSubresource order)
+				const uint32_t sourceIndex = slice * sourceMips + mip + skip;  // in the source chain
+				const uint32_t w = std::max(1u, desc.width >> (mip + skip));
+				const uint32_t h = std::max(1u, desc.height >> (mip + skip));
 				const uint32_t bx = (w + 3) / 4;
 				const uint32_t by = (h + 3) / 4;
 				// Decoded into a whole-block canvas, then cut to the mip's real size: a 2x2
 				// mip still arrives as one full 4x4 block.
 				const uint32_t cw = bx * 4;
 				std::vector<uint8_t> canvas(size_t(cw) * by * 4 * pixelBytes);
-				const SubresourceData& src = initial_data[index];
+				const SubresourceData& src = initial_data[sourceIndex];
 				const uint32_t srcPitch = src.row_pitch != 0 ? src.row_pitch : bx * blockBytes;
 				for (uint32_t y = 0; y < by; ++y)
 				{
@@ -121,6 +136,8 @@ namespace st::texfallback
 			}
 		}
 		desc.format = target;
+		desc.width = std::max(1u, desc.width >> skip);
+		desc.height = std::max(1u, desc.height >> skip);
 		desc.mip_levels = mips;
 		return true;
 	}

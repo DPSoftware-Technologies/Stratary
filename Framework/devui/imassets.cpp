@@ -704,6 +704,20 @@ void AssetExplorer::RefreshPreview () {
             }
             return;
         }
+        if (const LooseFile* loose = FindLoose(id)) {
+            const std::string file = "assets/" + loose->path;
+            const asset::AssetType type = asset::ClassifyByExtension(file);
+            if (type == asset::AssetType::Texture || type == asset::AssetType::Image) {
+                previewResource_ = wi::resourcemanager::Load(file);
+            } else if (loose->size <= 256 * 1024) {
+                std::vector<uint8_t> bytes;
+                if (ReadWholeFile(file, bytes) && LooksLikeText(bytes.data(), bytes.size())) {
+                    previewIsText_ = true;
+                    previewText_.assign(reinterpret_cast<const char*>(bytes.data()),
+                                        std::min<size_t>(bytes.size(), 8192));
+                }
+            }
+        }
         return;
     }
 
@@ -738,7 +752,7 @@ void AssetExplorer::DrawToolbar () {
     AssetSystem& assets = AssetSystem::Get();
 
     if (!editing_) {
-        ImGui::TextDisabled("Browsing mounted packages.");
+        ImGui::TextDisabled("Browsing packages + loose files.");
         ImGui::SameLine();
         if (ImGui::Button("New package")) BeginNew();
         ImGui::SameLine();
@@ -952,30 +966,37 @@ void AssetExplorer::CollectRows (std::vector<Row>& rows, bool applyFilters) cons
         }
     }
 
-    // Templates saved this session exist only as loose files until the next launch packs
-    // them; list them too, or a fresh "Save as Template" could not be dragged anywhere.
-    if (mountFilter_ < 0 && (typeFilter < 0 || typeFilter == static_cast<int>(asset::AssetType::Template))) {
-        RefreshLooseTemplates();
-        for (const LooseTemplate& t : looseTemplates_) {
-            if (!filter.empty() && asset::CanonicalPath(t.path).find(filter) == std::string::npos) continue;
+    // Loose files too: a project that does not pack has nothing else, and a script or template
+    // saved this session has not been packed yet.
+    if (mountFilter_ < 0) {
+        RefreshLooseFiles();
+        for (const LooseFile& f : looseFiles_) {
+            const asset::AssetType type = asset::ClassifyByExtension(f.path);
+            if (typeFilter >= 0 && typeFilter != static_cast<int>(type)) continue;
+            if (!filter.empty() && asset::CanonicalPath(f.path).find(filter) == std::string::npos) continue;
             Row row;
-            row.id     = asset::AssetIdFromPath(t.path);
-            row.path   = t.path;
+            row.id     = asset::AssetIdFromPath(f.path);
+            row.path   = f.path;
             row.mount  = "assets/";
-            row.type   = asset::AssetType::Template;
-            row.size   = t.size;
-            row.storedSize = t.size;
+            row.type   = type;
+            row.size   = f.size;
+            row.storedSize = f.size;
             row.origin = "file";
             rows.push_back(std::move(row));
         }
     }
 }
 
-void AssetExplorer::RefreshLooseTemplates () const {
+std::string AssetExplorer::DragPath (const Row& row) const {
+    const bool loose = !editing_ && row.origin == "file" && row.type != asset::AssetType::Template;
+    return loose ? row.mount + row.path : row.path;
+}
+
+void AssetExplorer::RefreshLooseFiles () const {
     const double now = ImGui::GetTime();
-    if (looseTemplatesStamp_ > 0.0 && now - looseTemplatesStamp_ < 3.0) return;
-    looseTemplatesStamp_ = now > 0.0 ? now : 0.001;
-    looseTemplates_.clear();
+    if (looseStamp_ > 0.0 && now - looseStamp_ < 3.0) return;
+    looseStamp_ = now > 0.0 ? now : 0.001;
+    looseFiles_.clear();
 
     std::error_code ec;
     const fs::path root = U8Path("assets");
@@ -987,13 +1008,21 @@ void AssetExplorer::RefreshLooseTemplates () const {
         if (!it->is_regular_file(ec)) continue;
         std::string ext = it->path().extension().u8string();
         for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-        if (ext != ".sttd") continue;
+        // The package files themselves and bookkeeping (.devsync) are not assets.
+        if (ext == ".strd" || ext.rfind(".stafp", 0) == 0) continue;
+        const std::string name = it->path().filename().u8string();
+        if (name.empty() || name[0] == '.') continue;
         const std::string rel = asset::NormalizePath(it->path().lexically_relative(root).generic_u8string());
-        // Already in a package: that row is listed above, and loading prefers this loose
-        // file anyway (st::ReadTemplateFile), so one row is enough.
+        // Already in a package: that row is listed above, one row is enough.
         if (assets.Exists(rel) || assets.Exists("assets/" + rel)) continue;
-        looseTemplates_.push_back(LooseTemplate{ rel, static_cast<uint64_t>(it->file_size(ec)) });
+        looseFiles_.push_back(LooseFile{ rel, static_cast<uint64_t>(it->file_size(ec)) });
     }
+}
+
+const AssetExplorer::LooseFile* AssetExplorer::FindLoose (uint64_t id) const {
+    for (const LooseFile& f : looseFiles_)
+        if (asset::AssetIdFromPath(f.path) == id) return &f;
+    return nullptr;
 }
 
 void AssetExplorer::DrawAssetTable () {
@@ -1090,7 +1119,7 @@ void AssetExplorer::DrawAssetTable () {
             AssetPayload payload;
             payload.id   = row.id;
             payload.type = row.type;
-            std::snprintf(payload.path, sizeof(payload.path), "%s", row.path.c_str());
+            std::snprintf(payload.path, sizeof(payload.path), "%s", DragPath(row).c_str());
             ImGui::SetDragDropPayload(SIMTARY_ASSET_PAYLOAD, &payload, sizeof(payload));
             ImGui::TextUnformatted(row.path.c_str());
             if (payload.IsModel())
@@ -1243,17 +1272,26 @@ void AssetExplorer::DrawInspector () {
             if (p == nullptr) continue;
             if ((a = p->Find(id)) != nullptr) pack = p;
         }
-        if (a == nullptr) { ImGui::TextDisabled("Selection is gone."); return; }
-
-        path        = pack->NameString(*a);
-        type        = static_cast<asset::AssetType>(a->type);
-        codec       = static_cast<asset::Codec>(a->codec);
-        size        = a->originalSize;
-        storedSize  = a->storedSize;
-        contentHash = a->contentHash;
-        flags       = a->flags;
-        partNumber  = pack->PartAt(a->partIndex).number;
-        origin      = "in " + U8Path(pack->Path()).filename().string();
+        if (a != nullptr) {
+            path        = pack->NameString(*a);
+            type        = static_cast<asset::AssetType>(a->type);
+            codec       = static_cast<asset::Codec>(a->codec);
+            size        = a->originalSize;
+            storedSize  = a->storedSize;
+            contentHash = a->contentHash;
+            flags       = a->flags;
+            partNumber  = pack->PartAt(a->partIndex).number;
+            origin      = "in " + U8Path(pack->Path()).filename().string();
+        } else if (const LooseFile* loose = FindLoose(id)) {
+            path   = loose->path;
+            type   = asset::ClassifyByExtension(path);
+            size   = loose->size;
+            flags  = asset::AssetFlag_Streamable;   // a plain file reads from any offset
+            origin = "loose file in assets/";
+        } else {
+            ImGui::TextDisabled("Selection is gone.");
+            return;
+        }
         ImGui::TextUnformatted(path.c_str());
     }
 
@@ -1289,7 +1327,7 @@ void AssetExplorer::DrawInspector () {
         ImGui::SameLine();
         if (ImGui::Button("Edit script")) {
             // Logical path = the mount point the game reaches this package under + its name.
-            std::string mount = App::Config().assetMountPoint;
+            std::string mount = !editing_ && pack == nullptr ? std::string("assets/") : App::Config().assetMountPoint;
             AssetSystem& assets = AssetSystem::Get();
             for (uint32_t m = 0; m < assets.MountCount(); ++m)
                 if (assets.PackAt(m) == (pack ? pack : sourcePack_)) mount = assets.MountAt(m).mountPoint;
@@ -1314,7 +1352,7 @@ void AssetExplorer::DrawInspector () {
 
     // Sounds: a player. Selecting anything else stops it.
     if (type == asset::AssetType::Sound || type == asset::AssetType::Music) {
-        std::string name = path;
+        std::string name = !editing_ && pack == nullptr ? "assets/" + path : path;
         const std::vector<uint8_t>* bytes = nullptr;
         AudioSourceFor(id, name, bytes);
         audio_.Select(id, name, bytes, size);

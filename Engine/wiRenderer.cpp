@@ -835,13 +835,15 @@ bool LoadShader(
 #ifdef __ANDROID__
 			// SIMTARY bring-up: on Mali every compute shader is a driver compile right here.
 			// "begin" without its "end" in logcat names the shader that hangs.
-			wi::backlog::post("shader begin: " + filename);
+			const bool pso_log = wi::arguments::HasArgument("pso_log"); // opt-in, like "pso begin"
+			if (pso_log) wi::backlog::post("shader begin: " + filename);
 			wi::Timer shaderTimer;
 #endif
 			bool success = device->CreateShader(stage, buffer.data(), buffer.size(), &shader, entrypoint.c_str());
 #ifdef __ANDROID__
-			wi::backlog::post("shader end: " + filename + " " + std::to_string((int)shaderTimer.elapsed_milliseconds()) + " ms" + (success ? "" : " FAILED"),
-				success ? wi::backlog::LogLevel::Default : wi::backlog::LogLevel::Error);
+			if (pso_log || !success)
+				wi::backlog::post("shader end: " + filename + " " + std::to_string((int)shaderTimer.elapsed_milliseconds()) + " ms" + (success ? "" : " FAILED"),
+					success ? wi::backlog::LogLevel::Default : wi::backlog::LogLevel::Error);
 #endif
 			if (success)
 			{
@@ -1082,6 +1084,7 @@ void LoadShaders()
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_RENDER], "volumetricCloud_renderCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_RENDER_CAPTURE], "volumetricCloud_renderCS_capture.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_REPROJECT], "volumetricCloud_reprojectCS.cso"); });
+	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_STEREO], "volumetricCloud_stereoCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_SHADOW_RENDER], "volumetricCloud_shadow_renderCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_FXAA], "fxaaCS.cso"); });
 	wi::jobsystem::Execute(ctx, [](wi::jobsystem::JobArgs args) { LoadShader(ShaderStage::CS, shaders[CSTYPE_POSTPROCESS_TEMPORALAA], "temporalaaCS.cso"); });
@@ -16879,6 +16882,65 @@ void Postprocess_VolumetricClouds(
 	wi::profiler::EndRange(range);
 	device->EventEnd(cmd);
 }
+void Postprocess_VolumetricClouds_Stereo(
+	const VolumetricCloudResources& res,
+	const VolumetricCloudResources& source,
+	const XMFLOAT4X4& sourceVP,
+	CommandList cmd
+)
+{
+	device->EventBegin("Postprocess_VolumetricClouds_Stereo", cmd);
+	auto range = wi::profiler::BeginRangeGPU("Volumetric Clouds Stereo", cmd);
+
+	BindCommonResources(cmd);
+
+	const int out = res.GetTemporalOutputIndex();
+	const int src = source.GetTemporalOutputIndex();
+	const Texture& output = res.texture_reproject[out];
+
+	PostProcess postprocess = {};
+	postprocess.resolution.x = output.GetDesc().width;
+	postprocess.resolution.y = output.GetDesc().height;
+	postprocess.resolution_rcp.x = 1.0f / postprocess.resolution.x;
+	postprocess.resolution_rcp.y = 1.0f / postprocess.resolution.y;
+
+	MiscCB cb = {};
+	cb.g_xTransform = sourceVP;
+	device->BindDynamicConstantBuffer(cb, CB_GETBINDSLOT(MiscCB), cmd);
+
+	device->BindComputeShader(&shaders[CSTYPE_POSTPROCESS_VOLUMETRICCLOUDS_STEREO], cmd);
+	device->PushConstants(&postprocess, sizeof(postprocess), cmd);
+	device->BindResource(&source.texture_reproject[src], 0, cmd);
+	device->BindResource(&source.texture_reproject_depth[src], 1, cmd);
+	const GPUResource* uavs[] = {
+		&res.texture_reproject[out],
+		&res.texture_reproject_depth[out],
+	};
+	device->BindUAVs(uavs, 0, arraysize(uavs), cmd);
+	{
+		GPUBarrier barriers[] = {
+			GPUBarrier::Image(&res.texture_reproject[out], res.texture_reproject[out].desc.layout, ResourceState::UNORDERED_ACCESS),
+			GPUBarrier::Image(&res.texture_reproject_depth[out], res.texture_reproject_depth[out].desc.layout, ResourceState::UNORDERED_ACCESS),
+		};
+		device->Barrier(barriers, arraysize(barriers), cmd);
+	}
+	device->Dispatch(
+		(postprocess.resolution.x + POSTPROCESS_BLOCKSIZE - 1) / POSTPROCESS_BLOCKSIZE,
+		(postprocess.resolution.y + POSTPROCESS_BLOCKSIZE - 1) / POSTPROCESS_BLOCKSIZE,
+		1,
+		cmd
+	);
+	{
+		GPUBarrier barriers[] = {
+			GPUBarrier::Image(&res.texture_reproject[out], ResourceState::UNORDERED_ACCESS, res.texture_reproject[out].desc.layout),
+			GPUBarrier::Image(&res.texture_reproject_depth[out], ResourceState::UNORDERED_ACCESS, res.texture_reproject_depth[out].desc.layout),
+		};
+		device->Barrier(barriers, arraysize(barriers), cmd);
+	}
+
+	wi::profiler::EndRange(range);
+	device->EventEnd(cmd);
+}
 void Postprocess_VolumetricClouds_Upsample(
 	const VolumetricCloudResources& res,
 	CommandList cmd
@@ -17258,9 +17320,8 @@ void Postprocess_Tonemap(
 
 	XMHALF4 exposure_brightness_contrast_saturation = XMHALF4(exposure, brightness, contrast, saturation);
 
+	static_assert(sizeof(PushConstantsTonemap) <= 12 * sizeof(uint32_t), "DX12 default root signature holds 12 root constants");
 	PushConstantsTonemap tonemap_push = {};
-	tonemap_push.resolution_rcp.x = 1.0f / desc.width;
-	tonemap_push.resolution_rcp.y = 1.0f / desc.height;
 	tonemap_push.exposure_brightness_contrast_saturation.x = uint(exposure_brightness_contrast_saturation.v);
 	tonemap_push.exposure_brightness_contrast_saturation.y = uint(exposure_brightness_contrast_saturation.v >> 32ull);
 	tonemap_push.flags_hdrcalibration = 0;

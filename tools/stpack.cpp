@@ -66,6 +66,15 @@
 #include "io/asset/SceneDescriptor.h"
 #include "io/asset/StHash.h"
 
+// Image downscaling for --max-image-size (mobile packs). The engine's vendored stb copies;
+// the implementations live here because the packer links no engine.
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_HDR
+#define STBI_FAILURE_USERMSG
+#include "Utility/stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "Utility/stb_image_write.h"
+
 namespace fs = std::filesystem;
 using namespace st::asset;
 
@@ -196,6 +205,7 @@ void PrintUsage () {
         "  --part-size   megabytes per .stafp part (default 50, maximum 100)\n"
         "  --chunk       kilobytes per compression frame (default 256)\n"
         "  --level       zstd level 1..19 (default 9, matching wi::Archive)\n"
+        "  --max-image-size N  halve png/jpg/tga/bmp larger than N px until they fit (mobile)\n"
         "  --stored      store everything uncompressed\n"
         "  --scene-dir   write the generated .stsd maps here as loose files instead of\n"
         "                packing them. A leading \"scenes/\" is stripped, so\n"
@@ -280,6 +290,78 @@ struct PassedMap {
     SceneDescriptor scene;
 };
 
+// --max-image-size: a png/jpg/tga/bmp wider or taller than the limit is halved (2x2 box
+// filter) until it fits and re-encoded in its own format under the same name, so every
+// reference still resolves. 16-bit images (heightmaps) and anything stb cannot read go in
+// untouched. A phone decodes every image to RGBA8 with mips (a 4096 PNG is ~85 MB in
+// memory), so this shrinks the APK and the GPU budget at once.
+struct ShrinkStats { uint32_t images = 0; uint64_t before = 0; uint64_t after = 0; };
+
+void AppendBytes (void* ctx, void* data, int size) {
+    auto* out = static_cast<std::vector<uint8_t>*>(ctx);
+    out->insert(out->end(), static_cast<uint8_t*>(data), static_cast<uint8_t*>(data) + size);
+}
+
+bool ShrinkImage (const std::string& ext, const std::vector<uint8_t>& in, uint32_t maxSize,
+                  std::vector<uint8_t>& out) {
+    if (ext != "png" && ext != "jpg" && ext != "jpeg" && ext != "tga" && ext != "bmp") return false;
+    const int len = static_cast<int>(in.size());
+    if (stbi_is_16_bit_from_memory(in.data(), len)) return false;
+    int w = 0, h = 0, n = 0;
+    if (!stbi_info_from_memory(in.data(), len, &w, &h, &n)) return false;
+    if (static_cast<uint32_t>(std::max(w, h)) <= maxSize) return false;
+
+    stbi_uc* pixels = stbi_load_from_memory(in.data(), len, &w, &h, &n, 0);
+    if (pixels == nullptr) return false;
+    std::vector<uint8_t> img(pixels, pixels + size_t(w) * h * n);
+    stbi_image_free(pixels);
+
+    while (static_cast<uint32_t>(std::max(w, h)) > maxSize && w > 1 && h > 1) {
+        const int nw = std::max(1, w / 2), nh = std::max(1, h / 2);
+        std::vector<uint8_t> half(size_t(nw) * nh * n);
+        for (int y = 0; y < nh; ++y)
+            for (int x = 0; x < nw; ++x)
+                for (int c = 0; c < n; ++c) {
+                    const int x0 = std::min(2 * x, w - 1), x1 = std::min(2 * x + 1, w - 1);
+                    const int y0 = std::min(2 * y, h - 1), y1 = std::min(2 * y + 1, h - 1);
+                    const int sum = img[(size_t(y0) * w + x0) * n + c] + img[(size_t(y0) * w + x1) * n + c] +
+                                    img[(size_t(y1) * w + x0) * n + c] + img[(size_t(y1) * w + x1) * n + c];
+                    half[(size_t(y) * nw + x) * n + c] = static_cast<uint8_t>((sum + 2) / 4);
+                }
+        img.swap(half);
+        w = nw;
+        h = nh;
+    }
+
+    out.clear();
+    int ok = 0;
+    if (ext == "png")                      ok = stbi_write_png_to_func(&AppendBytes, &out, w, h, n, img.data(), w * n);
+    else if (ext == "jpg" || ext == "jpeg") ok = stbi_write_jpg_to_func(&AppendBytes, &out, w, h, n, img.data(), 90);
+    else if (ext == "tga")                 ok = stbi_write_tga_to_func(&AppendBytes, &out, w, h, n, img.data());
+    else if (ext == "bmp")                 ok = stbi_write_bmp_to_func(&AppendBytes, &out, w, h, n, img.data());
+    return ok != 0 && !out.empty();
+}
+
+// AddFile, with --max-image-size applied on the way in.
+bool AddPackFile (AssetPackWriter& writer, const std::string& logical, const std::string& path,
+                  uint32_t maxImageSize, ShrinkStats& stats, std::string* error) {
+    if (maxImageSize > 0) {
+        const std::string ext = LowerExtNoDot(U8Path(path));
+        if (ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "tga" || ext == "bmp") {
+            std::vector<uint8_t> bytes, shrunk;
+            if (!ReadWholeFile(path, bytes, error)) return false;
+            if (ShrinkImage(ext, bytes, maxImageSize, shrunk) && shrunk.size() < bytes.size()) {
+                ++stats.images;
+                stats.before += bytes.size();
+                stats.after  += shrunk.size();
+                return writer.AddAuto(logical, shrunk.data(), shrunk.size(), AssetFlag_None, error);
+            }
+            return writer.AddAuto(logical, bytes.data(), bytes.size(), AssetFlag_None, error);
+        }
+    }
+    return writer.AddFile(logical, path, AssetFlag_None, error);
+}
+
 int CommandPack (const Args& args) {
     if (args.positional.empty()) { PrintUsage(); return Fail("pack needs a content directory"); }
     const std::string contentDir = args.positional[0];
@@ -290,6 +372,8 @@ int CommandPack (const Args& args) {
     const std::vector<std::string> resourceDirs = args.GetAll("resource-dir");
     const std::string mirrorDir = args.Get("mirror-resources");
     if (outDir.empty()) return Fail("pack needs --out <dir>");
+    const uint32_t maxImageSize = static_cast<uint32_t>(args.GetUint("max-image-size", 0));
+    ShrinkStats shrinkStats;
 
     Conflict conflict = Conflict::Override;
     if (!ParseConflict(args.Get("on-conflict"), conflict))
@@ -396,7 +480,7 @@ int CommandPack (const Args& args) {
                     continue;
                 }
             }
-            if (!writer.AddFile(target, entry.first.string(), AssetFlag_None, &error)) {
+            if (!AddPackFile(writer, target, entry.first.string(), maxImageSize, shrinkStats, &error)) {
                 resourceFailed = true;
                 return;
             }
@@ -580,9 +664,12 @@ int CommandPack (const Args& args) {
         const std::string logical = NormalizePath(fs::relative(p, root, ec).generic_string());
         if (ec || logical.empty()) continue;
         if (writer.Contains(logical)) continue;   // already pulled in as a scene resource
-        if (!writer.AddFile(logical, p.string(), AssetFlag_None, &error)) return Fail(error);
+        if (!AddPackFile(writer, logical, p.string(), maxImageSize, shrinkStats, &error)) return Fail(error);
         ++fileCount;
     }
+    if (shrinkStats.images > 0)
+        Say("  images  " + std::to_string(shrinkStats.images) + " shrunk to <= " + std::to_string(maxImageSize) +
+            " px: " + FormatBytes(shrinkStats.before) + " -> " + FormatBytes(shrinkStats.after));
 
     // What a passed-through map asks for that the package will not hold. This is the
     // whole reason the pass-through reads a reference list at all: a hand-swapped map

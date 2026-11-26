@@ -1,4 +1,6 @@
 #include "input/InputActions.h"
+#include "input/Motion.h"
+#include "xr/XRSystem.h"
 
 #include <algorithm>
 #include <cmath>
@@ -74,6 +76,37 @@ XMFLOAT2 ReadRaw(const Binding& b, int player) {
 		return frame.touchDelta;
 	case Source::TouchPress:
 		return XMFLOAT2(frame.touchDown ? 1.0f : 0.0f, 0.0f);
+	case Source::XRController: {
+		const st::xr::XRController& c = st::xr::XRSystem::Get().Controller(b.xrHand);
+		if (!c.active) return XMFLOAT2(0, 0);
+		const motion::Settings& ms = motion::Get();
+		auto tilt = [&ms](float deg) {   // degrees -> -1..1, deadzone, like the pad tilt
+			const float m = std::fabs(deg) <= ms.tiltDeadzone ? 0.0f
+			              : (std::fabs(deg) - ms.tiltDeadzone) / std::max(1.0f, ms.tiltRange - ms.tiltDeadzone);
+			return std::clamp(deg < 0 ? -m : m, -1.0f, 1.0f);
+		};
+		switch (b.xrInput) {
+		case XRInput::Trigger:     return XMFLOAT2(c.trigger, 0);
+		case XRInput::Squeeze:     return XMFLOAT2(c.squeeze, 0);
+		case XRInput::Stick:       return c.stick;
+		case XRInput::StickClick:  return XMFLOAT2(c.stickClick ? 1.0f : 0.0f, 0);
+		case XRInput::Primary:     return XMFLOAT2(c.primary ? 1.0f : 0.0f, 0);
+		case XRInput::Secondary:   return XMFLOAT2(c.secondary ? 1.0f : 0.0f, 0);
+		case XRInput::Menu:        return XMFLOAT2(c.menu ? 1.0f : 0.0f, 0);
+		case XRInput::Tilt:        return c.poseValid ? XMFLOAT2(tilt(c.tiltRight), tilt(c.tiltForward)) : XMFLOAT2(0, 0);
+		case XRInput::TiltRight:   return XMFLOAT2(c.poseValid ? tilt(c.tiltRight) : 0.0f, 0);
+		case XRInput::TiltForward: return XMFLOAT2(c.poseValid ? tilt(c.tiltForward) : 0.0f, 0);
+		case XRInput::Twist:       return XMFLOAT2(c.poseValid ? tilt(c.twist) : 0.0f, 0);
+		}
+		return XMFLOAT2(0, 0);
+	}
+	case Source::GamepadGyro:
+	case Source::GamepadTilt: {
+		const XMFLOAT2 v = b.source == Source::GamepadGyro ? motion::Rate(player) : motion::Tilt(player);
+		if (b.motion == MotionComponent::X) return XMFLOAT2(v.x, 0.0f);
+		if (b.motion == MotionComponent::Y) return XMFLOAT2(v.y, 0.0f);
+		return v;
+	}
 	}
 	return XMFLOAT2(0, 0);
 }
@@ -92,7 +125,8 @@ float Magnitude(const XMFLOAT2& v) { return std::sqrt(v.x * v.x + v.y * v.y); }
 
 DeviceGate& Gate() { return gate; }
 
-void BeginFrame(float /*dt*/, const XMFLOAT2& pointerDelta, float scrollDelta) {
+void BeginFrame(float dt, const XMFLOAT2& pointerDelta, float scrollDelta) {
+	motion::Update(dt);   // pad gyro / tilt, once per frame for every player
 	frame.pointerDelta = pointerDelta;
 	frame.scroll       = scrollDelta;
 
@@ -119,6 +153,9 @@ DeviceClass Binding::Device() const {
 	switch (source) {
 	case Source::GamepadAxis:
 	case Source::GamepadStick:
+	case Source::GamepadGyro:
+	case Source::GamepadTilt:
+	case Source::XRController:
 		return DeviceClass::Gamepad;
 	case Source::MouseDelta:
 	case Source::MouseScroll:
@@ -157,6 +194,14 @@ std::string Binding::Describe() const {
 	case Source::TouchPosition: body = "Primary Touch Position"; break;
 	case Source::TouchDelta:    body = "Primary Touch Drag"; break;
 	case Source::TouchPress:    body = "Primary Touch/Tap"; break;
+	case Source::GamepadGyro:   body = motion == MotionComponent::X ? "Gyro Yaw" : motion == MotionComponent::Y ? "Gyro Pitch" : "Gyro"; break;
+	case Source::GamepadTilt:   body = motion == MotionComponent::X ? "Tilt Roll" : motion == MotionComponent::Y ? "Tilt Pitch" : "Tilt"; break;
+	case Source::XRController: {
+		static const char* names[] = { "Trigger", "Squeeze", "Stick", "Stick Click", "Primary", "Secondary", "Menu",
+		                               "Tilt", "Tilt Right", "Tilt Forward", "Twist" };
+		body = std::string(xrHand == 0 ? "XR Left " : "XR Right ") + names[int(xrInput)];
+		break;
+	}
 	}
 
 	switch (part) {
@@ -270,6 +315,19 @@ ActionBuilder& ActionBuilder::StickBinding(Stick s, float scale) {
 }
 ActionBuilder& ActionBuilder::Axis(GamepadAxis a, float scale, Part part) {
 	Binding x; x.source = Source::GamepadAxis; x.axis = a; x.scale = scale; x.part = part;
+	return push(x);
+}
+ActionBuilder& ActionBuilder::XR(int hand, XRInput input, float scale, Part part) {
+	Binding x; x.source = Source::XRController; x.xrHand = uint8_t(hand == 0 ? 0 : 1); x.xrInput = input;
+	x.scale = scale; x.part = part;
+	return push(x);
+}
+ActionBuilder& ActionBuilder::Gyro(float scale, MotionComponent c, Part part) {
+	Binding x; x.source = Source::GamepadGyro; x.motion = c; x.scale = scale; x.part = part;
+	return push(x);
+}
+ActionBuilder& ActionBuilder::Tilt(float scale, MotionComponent c, Part part) {
+	Binding x; x.source = Source::GamepadTilt; x.motion = c; x.scale = scale; x.part = part;
 	return push(x);
 }
 ActionBuilder& ActionBuilder::MouseDelta(float scale) {

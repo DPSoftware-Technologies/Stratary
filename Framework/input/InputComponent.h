@@ -84,6 +84,9 @@ struct InputComponent : wi::scene::NativeComponent {
 
 	void Start() override;
 	void Compute(float dt) override;
+	// Disabled = no input: without this the last sample stayed (a held stick kept
+	//	flying, a Pressed stayed true every frame).
+	void OnDisable() override;
 	void DrawDebug() override;
 	void DescribeParams(wi::vector<NativeParam>& out) override;
 

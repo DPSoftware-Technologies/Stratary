@@ -114,7 +114,7 @@ public:
 
     // Rescan the loose .sttd files under assets/ on the next draw. The editor calls it after
     // a template save, so the new file is draggable before any package holds it.
-    void InvalidateLooseTemplates () { looseTemplatesStamp_ = 0.0; }
+    void InvalidateLooseFiles () { looseStamp_ = 0.0; }
 
 private:
     // one row of the working set
@@ -163,6 +163,9 @@ private:
     };
     // `applyFilters` false = every row (the browser's folder tree needs the whole shape).
     void CollectRows (std::vector<Row>& rows, bool applyFilters) const;
+    // What a drag out of this window carries: a package asset's logical path, a loose file's
+    // real one ("assets/..."). Templates keep the short form their loader resolves itself.
+    std::string DragPath (const Row& row) const;
 
     // Browser view: the Unity-style one. Folder tree on the left (with type shortcuts),
     // breadcrumbs, and a grid of folder / file tiles - thumbnails for images.
@@ -241,10 +244,13 @@ private:
 
     // Loose .sttd files under assets/ that no mounted package holds - templates saved this
     // session. Listed in browse mode beside the packages, rescanned every few seconds.
-    struct LooseTemplate { std::string path; uint64_t size = 0; };
-    mutable std::vector<LooseTemplate> looseTemplates_;
-    mutable double                     looseTemplatesStamp_ = 0.0;
-    void RefreshLooseTemplates () const;
+    // Files under <exe>/assets that no mounted package holds: everything in a project that
+    // does not pack, and what was saved this session (scripts, templates) in one that does.
+    struct LooseFile { std::string path; uint64_t size = 0; };   // path relative to assets/
+    mutable std::vector<LooseFile> looseFiles_;
+    mutable double                 looseStamp_ = 0.0;
+    void RefreshLooseFiles () const;
+    const LooseFile* FindLoose (uint64_t id) const;
     std::vector<std::string> queuedImports_;
     std::vector<std::string> queuedMounts_;
 

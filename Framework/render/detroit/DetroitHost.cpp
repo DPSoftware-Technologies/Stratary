@@ -134,6 +134,13 @@ void DetroitRenderer::RenderXREyes (float dt) {
         graphics_.MirrorTo(path, false);
         path.setlayerMask(gamePath_.getLayerMask());
         path.custom_post_processes = gamePath_.custom_post_processes;
+    }, [this](const wi::scene::CameraComponent& camera, const wi::graphics::Texture& image) {
+        // Extensions' overlays (cockpit HUD) in each eye, projected with that eye's camera.
+        Texture eyeImage;
+        eyeImage.external = &image;
+        eyeImage.width = image.desc.width;
+        eyeImage.height = image.desc.height;
+        st::appsystems::RenderOverlayAll(*ui_, eyeImage, camera);
     });
 }
 

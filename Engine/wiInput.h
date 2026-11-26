@@ -185,6 +185,14 @@ namespace wi::input
 		XMFLOAT2 thumbstick_R_raw = XMFLOAT2(0, 0);
 		float trigger_L_raw = 0;
 		float trigger_R_raw = 0;
+
+		// SIMTARY: motion sensors (DualSense, DualShock 4, Switch Pro, ... through SDL).
+		//	SDL's axes for a pad held in front of you: +X right, +Y up, +Z toward you.
+		//	gyro = angular velocity, rad/s, right-handed about those axes; accel = m/s^2,
+		//	reading about +9.8 on +Y when the pad lies flat. Raw: no bias removal, no filter.
+		bool has_motion = false;
+		XMFLOAT3 gyro = XMFLOAT3(0, 0, 0);
+		XMFLOAT3 accel = XMFLOAT3(0, 0, 0);
 	};
 	struct ControllerFeedback
 	{
@@ -213,6 +221,11 @@ namespace wi::input
 	// SIMTARY: a button held by something that is not a local device - a remote viewer (BHS
 	//	streaming) or tooling. Down() answers true for it on player 0 until it is released.
 	void InjectButton(BUTTON button, bool down);
+	// SIMTARY: a virtual gamepad (on-screen touch controls). Merged into player 0 on every
+	//	Update - buttons OR'd, each stick the larger of the real and the virtual one,
+	//	triggers the max - so every gamepad binding works from the touch screen. nullptr
+	//	turns it off.
+	void SetVirtualController(const ControllerState* state);
 	// check if a button has been just released
 	bool Release(BUTTON button, int playerindex = 0);
 	// check if a button is held down
@@ -225,6 +238,9 @@ namespace wi::input
 	void HidePointer(bool value);
 	// read analog input from controllers, like thumbsticks or triggers
 	XMFLOAT4 GetAnalog(GAMEPAD_ANALOG analog, int playerIndex = 0);
+	// SIMTARY: the pad's motion sensors (see ControllerState::gyro / accel). False when the
+	//	player has no pad or the pad has no gyro (Xbox pads, any pad on XInput).
+	bool GetMotion(int playerIndex, XMFLOAT3* gyro, XMFLOAT3* accel);
 
 	// Deadzone / response shaping, shared by EVERY controller backend (XInput,
 	//	RawInput, SDL, PS5, Apple). It used to live as three separate hardcoded

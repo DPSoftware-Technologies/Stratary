@@ -20,12 +20,54 @@
 // the change is audible/visible on the next Update, and Set*() writes the same NCA_ key
 // that Bind() reads, so it survives a save and reload. A hand-drawn DrawDebug() reaches
 // the same place, but only by calling SaveBoundParams() itself.
+namespace {
+
+bool HasStarted(const wi::scene::NativeComponent& component)
+{
+	if (component.scene == nullptr)
+		return false;
+	const auto it = component.scene->nativeComponents.instances.find(component.entity);
+	if (it == component.scene->nativeComponents.instances.end())
+		return false;
+	for (const auto& inst : it->second)
+		if (inst.component.get() == &component)
+			return inst.started;
+	return false;
+}
+
+// A component reads its settings in Start(). Edit mode builds components and never starts
+//	them (nor does a disabled one start), so their members still hold the C++ defaults: show
+//	the SAVED values instead. Without this a checkbox saved as off showed as on after Stop.
+void LoadSavedParams(wi::scene::NativeComponent& component,
+	wi::vector<wi::scene::NativeComponent::NativeParam>& params)
+{
+	using Param = wi::scene::NativeComponent::NativeParam;
+	for (const Param& p : params)
+	{
+		if (p.name == nullptr || p.value == nullptr || !component.HasParam(p.name))
+			continue;
+		switch (p.type)
+		{
+		case Param::Type::Bool:   *(bool*)p.value = component.GetBool(p.name, *(bool*)p.value); break;
+		case Param::Type::Int:
+		case Param::Type::Enum:   *(int*)p.value = component.GetInt(p.name, *(int*)p.value); break;
+		case Param::Type::Float:  *(float*)p.value = component.GetFloat(p.name, *(float*)p.value); break;
+		case Param::Type::String: *(std::string*)p.value = component.GetString(p.name, *(std::string*)p.value); break;
+		default: break;
+		}
+	}
+}
+
+} // namespace
+
 void NativeComponentParamsGUI(wi::scene::NativeComponent& component)
 {
 	wi::vector<wi::scene::NativeComponent::NativeParam> params;
 	component.DescribeParams(params);
 	if (params.empty())
 		return;
+	if (!HasStarted(component))
+		LoadSavedParams(component, params);
 
 	using Param = wi::scene::NativeComponent::NativeParam;
 	const char* openGroup = nullptr;

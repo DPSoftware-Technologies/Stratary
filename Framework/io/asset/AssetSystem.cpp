@@ -7,6 +7,7 @@
 #include "wiHelper.h"
 #include "wiArchive.h"
 #include "wiBacklog.h"
+#include "../ApkFiles.h"
 
 namespace st {
 
@@ -40,6 +41,38 @@ void ReportBlobDecode (uint64_t done, uint64_t total, void* userdata) {
                     (static_cast<float>(done) / static_cast<float>(total));
     (*ctx->progress)(f, "Decompressing map data (" + asset::FormatBytes(done) +
                         " of " + asset::FormatBytes(total) + ")");
+}
+
+// Android: a file no mounted pack holds may still be inside the APK (shaders, loose
+// .stsd maps, the splash). A real file on disk is left to the engine's own reader, so a
+// folder pushed with adb keeps shadowing the APK. Off Android these never match.
+bool ApkCandidate (const std::string& fileName) {
+    return st::apk::Available() && !st::apk::OnDisk(fileName);
+}
+
+bool ApkRead (const std::string& fileName, const uint8_t** data, size_t* size) {
+    if (!ApkCandidate(fileName)) return false;
+    st::apk::View view;
+    if (!st::apk::Open(fileName, view)) return false;
+    // Copied, so SourceFree's delete[] owns it like any other materialised asset. Packs,
+    // the big ones, are mapped by AssetPack instead and never come through here.
+    uint8_t* owned = new (std::nothrow) uint8_t[view.size ? view.size : 1];
+    if (owned == nullptr) { st::apk::Close(view); return false; }
+    if (view.size) std::memcpy(owned, view.data, static_cast<size_t>(view.size));
+    *data = owned;
+    *size = static_cast<size_t>(view.size);
+    st::apk::Close(view);
+    return true;
+}
+
+// A loose map read through wi::helper (and so through the APK on Android) before the
+// plain-file reader, which only ever sees the disk.
+bool ReadLooseScene (const std::string& stsdPath, asset::SceneDescriptor& out, bool loadBlobs,
+                     std::string* error, const asset::ReadProgress& progress) {
+    std::vector<uint8_t> bytes;
+    if (wi::helper::FileRead(stsdPath, bytes))
+        return asset::ParseSceneDescriptor(bytes.data(), bytes.size(), out, loadBlobs, error, progress);
+    return asset::ReadSceneDescriptor(stsdPath, out, loadBlobs, error, progress);
 }
 
 } // namespace
@@ -160,7 +193,7 @@ bool AssetSystem::SourceRead (const std::string& fileName, const uint8_t** data,
 
     const asset::AssetPack* pack = nullptr;
     const asset::StrdAsset* a = self->Find(fileName, &pack);
-    if (a == nullptr) return false;   // decline; the engine falls back to the filesystem
+    if (a == nullptr) return ApkRead(fileName, data, size);   // else decline: the engine reads the disk
 
     self->NoteAssetServed(*pack, *a);
 
@@ -204,14 +237,22 @@ void AssetSystem::SourceFree (const uint8_t* data, void* ud) {
 
 bool AssetSystem::SourceExists (const std::string& fileName, void* ud) {
     AssetSystem* self = static_cast<AssetSystem*>(ud);
-    return self != nullptr && self->Find(fileName) != nullptr;
+    if (self == nullptr) return false;
+    if (self->Find(fileName) != nullptr) return true;
+    return ApkCandidate(fileName) && st::apk::Exists(fileName);
 }
 
 bool AssetSystem::SourceStat (const std::string& fileName, uint64_t* size, uint64_t* timestamp, void* ud) {
     AssetSystem* self = static_cast<AssetSystem*>(ud);
     if (self == nullptr) return false;
     const asset::StrdAsset* a = self->Find(fileName);
-    if (a == nullptr) return false;
+    if (a == nullptr) {
+        uint64_t apkSize = 0;
+        if (!ApkCandidate(fileName) || !st::apk::Size(fileName, &apkSize)) return false;
+        if (size) *size = apkSize;
+        if (timestamp) *timestamp = 0;   // the APK cannot change under a running process
+        return true;
+    }
 
     if (size) *size = a->originalSize;
     // Deliberately 0, not the pack's build time. A mounted package is immutable for the
@@ -295,7 +336,7 @@ bool AssetSystem::ReadSceneInfo (const std::string& stsdPath, asset::SceneDescri
     std::vector<uint8_t> bytes;
     if (Read(stsdPath, bytes, nullptr))
         return asset::ParseSceneDescriptor(bytes.data(), bytes.size(), out, false, error);
-    return asset::ReadSceneDescriptor(stsdPath, out, false, error);
+    return ReadLooseScene(stsdPath, out, false, error, asset::ReadProgress{});
 }
 
 std::vector<std::string> AssetSystem::MissingAssetsFor (const asset::SceneDescriptor& scene) const {
@@ -342,7 +383,7 @@ Entity AssetSystem::LoadScene (Scene& scene, const std::string& stsdPath,
     if (Read(stsdPath, bytes, nullptr)) {
         ok = asset::ParseSceneDescriptor(bytes.data(), bytes.size(), descriptor, true, error, readProgress);
     } else {
-        ok = asset::ReadSceneDescriptor(stsdPath, descriptor, true, error, readProgress);
+        ok = ReadLooseScene(stsdPath, descriptor, true, error, readProgress);
     }
     if (!ok) {
         wi::backlog::post("AssetSystem: cannot load " + stsdPath +

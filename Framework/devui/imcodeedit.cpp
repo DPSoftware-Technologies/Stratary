@@ -475,6 +475,32 @@ std::string CodeEditor::TypeOfVariable (const std::string& name) const {
     return it->second;
 }
 
+std::string CodeEditor::TypeOfChain (const std::string& chain) const {
+    if (api_ == nullptr) return std::string();
+    std::string type;
+    for (size_t start = 0, step = 0; start <= chain.size(); ++step) {
+        size_t end = chain.find('.', start);
+        if (end == std::string::npos) end = chain.size();
+        const std::string name = chain.substr(start, end - start);
+        start = end + 1;
+        if (step == 0) {
+            type = TypeOfVariable(name);
+            if (type.empty() && api_->classes.count(name)) type = name;
+        } else {
+            const auto cls = api_->classes.find(type);
+            type.clear();
+            if (cls == api_->classes.end()) break;
+            for (const Symbol& m : cls->second)
+                if (!m.callable && m.name == name) type = m.detail;   // a property's detail is its type
+        }
+        if (!type.empty() && type.back() == '?') type.pop_back();
+        const auto alias = api_->aliases.find(type);
+        if (alias != api_->aliases.end()) type = alias->second;
+        if (type.empty()) break;
+    }
+    return type;
+}
+
 void CodeEditor::UpdateCompletion (bool force) {
     std::string owner;
     const std::string prefix = WordBeforeCursor(&owner);
@@ -510,8 +536,7 @@ void CodeEditor::UpdateCompletion (bool force) {
             auto ns = api_->namespaces.find(owner);
             if (ns != api_->namespaces.end()) members = &ns->second;
             if (!members) {
-                const std::string type = TypeOfVariable(owner.substr(owner.find_last_of('.') == std::string::npos ? 0 : owner.find_last_of('.') + 1));
-                auto cls = api_->classes.find(type);
+                auto cls = api_->classes.find(TypeOfChain(owner));
                 if (cls != api_->classes.end()) members = &cls->second;
             }
         }

@@ -14,6 +14,7 @@
 
 #include "stNativeComponent.h"
 #include "scene/PlayControl.h"
+#include "scene/CameraManager.h"
 #include "terrain/TerrainSystem.h"
 #include "input/InputComponent.h"
 
@@ -29,7 +30,7 @@ using namespace wi::scene;
 
 namespace st {
 
-struct ChaseCameraComponent : NativeComponent {
+struct ChaseCameraComponent : st::GameCameraComponent {
     ST_NATIVE_COMPONENT_MAIN_THREAD()
 
     float distance    = 10.0f;  // metres behind
@@ -47,7 +48,14 @@ struct ChaseCameraComponent : NativeComponent {
     bool  invertLookY = false;
     float recenter    = 1.5f;   // s without look input before the chase view swings back
 
+    bool Usable () const override { return GetBool("active", active); }
+    void MakeUsable () override {
+        active = true;
+        SetBool("active", true);
+    }
+
     void Start () override {
+        BindGameCamera();
         Bind(distance, "distance");
         Bind(pitch, "pitch");
         Bind(lookHeight, "lookHeight");
@@ -70,7 +78,10 @@ struct ChaseCameraComponent : NativeComponent {
     // fixed steps), which runs after the components' Update. Following it from Update read
     // the previous step's pose, so the camera trailed by a varying amount - visible judder.
     void LateUpdate (float /*sceneDt*/) override {
-        if (!active || scene == nullptr) return;
+        if (scene == nullptr || !active || CameraManager::Main(*scene) != this) {
+            Destroy();   // one pair of ears: only the main camera has them
+            return;
+        }
         const TransformComponent* t = scene->transforms.GetComponent(entity);
         if (t == nullptr) return;
         const float dt = st::PlayControl::Get().RealDelta();
@@ -95,14 +106,26 @@ struct ChaseCameraComponent : NativeComponent {
         out.push_back(NativeParam::Float("lookHeight", &lookHeight, 0.0f, 5.0f));
         out.push_back(NativeParam::Float("follow", &follow, 0.5f, 30.0f));
         out.push_back(NativeParam::Float("turnFollow", &turnFollow, 0.1f, 20.0f));
-        out.push_back(NativeParam::Float("interiorX", &interiorX, -2.0f, 2.0f, nullptr, "Internal view"));
-        out.push_back(NativeParam::Float("interiorY", &interiorY, -1.0f, 3.0f, nullptr, "Internal view"));
-        out.push_back(NativeParam::Float("interiorZ", &interiorZ, -3.0f, 3.0f, nullptr, "Internal view"));
+        // Ranges fit aircraft too: a jet's cockpit sits several metres ahead of its CG.
+        out.push_back(NativeParam::Float("interiorX", &interiorX, -10.0f, 10.0f, nullptr, "Internal view"));
+        out.push_back(NativeParam::Float("interiorY", &interiorY, -3.0f, 8.0f, nullptr, "Internal view"));
+        out.push_back(NativeParam::Float("interiorZ", &interiorZ, -20.0f, 20.0f, nullptr, "Internal view"));
         out.push_back(NativeParam::Float("lookSpeed", &lookSpeed, 0.2f, 8.0f, nullptr, "Look"));
         out.push_back(NativeParam::Bool("invertLookY", &invertLookY, nullptr, "Look"));
         out.push_back(NativeParam::Float("recenter", &recenter, 0.0f, 10.0f, "0 = never", "Look"));
         out.push_back(NativeParam::Bool("orbit", &orbit));
         out.push_back(NativeParam::Bool("active", &active));
+        out.push_back(NativeParam::Int("priority", &priority, 0, 0, "Highest enabled camera is the main one"));
+        out.push_back(NativeParam::Action("Set as main camera",
+            [](NativeComponent& c) { CameraManager::SetMain(*c.scene, c.entity); }));
+        out.push_back(NativeParam::Bool("xrHeadRotation", &xrHeadRotation,
+            "VR: turning your head turns the view. Off = locked to this camera (short use only)"));
+        out.push_back(NativeParam::Bool("xrHeadPosition", &xrHeadPosition,
+            "VR: moving your head moves the view. Off = head stays at this camera (stereo kept)"));
+        out.push_back(NativeParam::Bool("xrUseFov", &xrUseFov,
+            "VR: use this camera's field of view (narrow = zoom). Off = the headset's own"));
+        out.push_back(NativeParam::Bool("xrDepthOfField", &xrDepthOfField,
+            "VR: depth-of-field blur in the headset too (sensor views). Needs Depth of Field on"));
     }
 
 private:
@@ -167,7 +190,7 @@ private:
         float diff = heading - heading_;
         while (diff > XM_PI) diff -= XM_2PI;
         while (diff < -XM_PI) diff += XM_2PI;
-        heading_ += diff * std::min(1.0f, dt * turnFollow);
+        heading_ += diff * (1.0f - std::exp(-dt * turnFollow));   // frame-rate independent
 
         const XMFLOAT3 p = t.GetPosition();
         const XMFLOAT3 target(p.x, p.y + lookHeight, p.z);
@@ -175,14 +198,17 @@ private:
         const XMFLOAT3 desired(target.x - std::sin(yaw) * std::cos(pitch_) * distance,
                                target.y + std::sin(pitch_) * distance,
                                target.z - std::cos(yaw) * std::cos(pitch_) * distance);
-        // A jump no vehicle makes in a frame (teleport, respawn, a geo world re-centre) snaps
-        //	instead of easing - eased, the camera would sweep across the whole map.
-        const float jx = desired.x - pos_.x, jy = desired.y - pos_.y, jz = desired.z - pos_.z;
-        const bool teleported = jx * jx + jy * jy + jz * jz > 500.0f * 500.0f;
-        const float k = init_ && !teleported ? std::min(1.0f, dt * follow) : 1.0f;
-        pos_.x += (desired.x - pos_.x) * k;
-        pos_.y += (desired.y - pos_.y) * k;
-        pos_.z += (desired.z - pos_.z) * k;
+        // The camera rides WITH the vehicle; only its offset from it is eased. Easing the
+        //	absolute position left it trailing by speed x (1/follow - dt): 55 m behind a jet
+        //	instead of 24, and since dt varies frame to frame the jet shook on screen at speed.
+        //	A teleport, respawn or geo re-centre moves the target and the offset with it, so
+        //	nothing sweeps across the map either.
+        const XMFLOAT3 want(desired.x - target.x, desired.y - target.y, desired.z - target.z);
+        const float k = init_ ? 1.0f - std::exp(-dt * follow) : 1.0f;   // frame-rate independent
+        offset_.x += (want.x - offset_.x) * k;
+        offset_.y += (want.y - offset_.y) * k;
+        offset_.z += (want.z - offset_.z) * k;
+        pos_ = XMFLOAT3(target.x + offset_.x, target.y + offset_.y, target.z + offset_.z);
         st::terrain::GroundSample ground;
         if (st::terrain::TerrainSystem::Get().Sample(pos_.x, pos_.z, ground))
             pos_.y = std::max(pos_.y, ground.height + 1.0f);
@@ -210,6 +236,8 @@ private:
         cam.SetDirty();
         cam.UpdateTransform();
         XMStoreFloat3(&pos_, T);  // so switching back to chase starts from here
+        const XMFLOAT3 p = t.GetPosition();
+        offset_ = XMFLOAT3(pos_.x - p.x, pos_.y - (p.y + lookHeight), pos_.z - p.z);
         Apply(cam);
     }
 
@@ -253,6 +281,7 @@ private:
     float idle_ = 0.0f;
     float heading_ = 0.0f;
     XMFLOAT3 pos_ = XMFLOAT3(0, 0, 0);
+    XMFLOAT3 offset_ = XMFLOAT3(0, 0, 0);   // camera - target, eased
     bool init_ = false;
 };
 

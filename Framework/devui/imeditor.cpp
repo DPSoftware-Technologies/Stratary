@@ -1,4 +1,5 @@
 #include "imeditor.h"
+#include "xr/XRSystem.h"
 
 #include "scene/PlayControl.h"
 
@@ -767,6 +768,7 @@ void st::EditorUI::DrawDockHost(App& app, wi::scene::Scene& scene)
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("Wireframe frustum for every Camera component in the scene");
 			debugChanged |= ImGui::MenuItem("Active game camera", nullptr, &debug_.gameCamera);
+			debugChanged |= ImGui::MenuItem("Headset view (VR)", nullptr, &debug_.xrHead);
 			if (ImGui::IsItemHovered())
 				ImGui::SetTooltip("The camera the game renders through. It is a standalone wi::scene::GetCamera(), not a scene component, so the engine's own camera debug pass never draws it.");
 			ImGui::Separator();
@@ -1099,6 +1101,38 @@ void st::EditorUI::DrawViewport(const char* title, bool* p_open, wi::RenderPath3
 				ImVec2(imagePos.x + imageSize.x, imagePos.y + imageSize.y),
 				IM_COL32(255, 150, 40, 220), 0.0f, 0, 3.0f);
 
+		// Where the headset is looking, in numbers (its frustum is drawn in the picture, in
+		//	cyan). Angles are the head against the seat, as recentred with F9.
+		if (exactFit && debug_.xrHead)
+		{
+			const st::xr::XRSystem& xr = st::xr::XRSystem::Get();
+			if (xr.IsRunning() && xr.Head().valid)
+			{
+				const XMVECTOR q = XMLoadFloat4(&xr.Head().orientation);
+				XMFLOAT3 f, r, u;
+				XMStoreFloat3(&f, XMVector3Rotate(XMVectorSet(0, 0, 1, 0), q));
+				XMStoreFloat3(&r, XMVector3Rotate(XMVectorSet(1, 0, 0, 0), q));
+				XMStoreFloat3(&u, XMVector3Rotate(XMVectorSet(0, 1, 0, 0), q));
+				char line[200];
+				std::snprintf(line, sizeof(line), "VR head  yaw %+.1f  pitch %+.1f  roll %+.1f%s",
+					XMConvertToDegrees(std::atan2(f.x, f.z)),
+					XMConvertToDegrees(std::asin(std::clamp(f.y, -1.0f, 1.0f))),
+					XMConvertToDegrees(std::atan2(-r.y, u.y)),
+					xr.HeadLocked() ? (xr.HeadPositionIgnored() ? "  (rotation + position ignored by main camera)"
+						: "  (rotation ignored by main camera)")
+						: xr.HeadPositionIgnored() ? "  (position ignored by main camera)" : "");
+				const ImVec2 at(imagePos.x + 10, imagePos.y + 8);
+				ImGui::GetWindowDrawList()->AddText(ImVec2(at.x + 1, at.y + 1), IM_COL32(0, 0, 0, 220), line);
+				ImGui::GetWindowDrawList()->AddText(at, IM_COL32(80, 230, 255, 255), line);
+				if (std::fabs(xr.Zoom() - 1.0f) > 0.01f)
+				{
+					char zoom[48];
+					std::snprintf(zoom, sizeof(zoom), "VR zoom x%.2f (camera FOV)", xr.Zoom());
+					ImGui::GetWindowDrawList()->AddText(ImVec2(at.x, at.y + ImGui::GetTextLineHeight()), IM_COL32(80, 230, 255, 255), zoom);
+				}
+			}
+		}
+
 		// Drop a MODEL out of the Resource Explorer onto the viewport and it is merged into
 		//	the scene at the spawn point, the same place the Create menu puts a new object.
 		//	Anything that is not a model declines here, so dragging a texture over the image
@@ -1254,6 +1288,7 @@ void st::EditorUI::LoadDebugSettings()
 	//	leaves the built-in default alone - including the two camera draws, which start on.
 	debug_.cameras       = store.GetBool(DebugKey("cameras"),       debug_.cameras);
 	debug_.gameCamera    = store.GetBool(DebugKey("gameCamera"),    debug_.gameCamera);
+	debug_.xrHead        = store.GetBool(DebugKey("xrHead"),        debug_.xrHead);
 	debug_.colliders     = store.GetBool(DebugKey("colliders"),     debug_.colliders);
 	debug_.emitters      = store.GetBool(DebugKey("emitters"),      debug_.emitters);
 	debug_.envProbes     = store.GetBool(DebugKey("envProbes"),     debug_.envProbes);
@@ -1276,6 +1311,7 @@ void st::EditorUI::SaveDebugSettings() const
 
 	store.SetBool(DebugKey("cameras"),       debug_.cameras);
 	store.SetBool(DebugKey("gameCamera"),    debug_.gameCamera);
+	store.SetBool(DebugKey("xrHead"),        debug_.xrHead);
 	store.SetBool(DebugKey("colliders"),     debug_.colliders);
 	store.SetBool(DebugKey("emitters"),      debug_.emitters);
 	store.SetBool(DebugKey("envProbes"),     debug_.envProbes);
@@ -2422,9 +2458,9 @@ bool st::EditorUI::RefuseSaveInPlayMode()
 	//	write wherever the vehicles drove to. Unity refuses too.
 	if (st::PlayControl::Get().IsEditing())
 		return false;
-	lastSaveMessage_ = "not saved: in Play mode - Stop (F5) first";
-	wi::backlog::post("Editor: not saved - the scene is in Play mode. Stop first (F5); changes made "
-		"while playing are not kept.", wi::backlog::LogLevel::Warning);
+	lastSaveMessage_ = "not saved: in Play mode - Stop (F5) or Save State first";
+	wi::backlog::post("Editor: not saved - the scene is in Play mode. Stop (F5) throws play-time changes "
+		"away, \"Save State\" keeps them; then save.", wi::backlog::LogLevel::Warning);
 	return true;
 }
 
@@ -2893,6 +2929,12 @@ void st::EditorUI::ReleaseFreeCamLook()
 	freeCamLookWanted_ = false;
 }
 
+void st::EditorUI::CollectPlayCreated(std::unordered_set<wi::ecs::Entity>& out) const
+{
+	// While playing, history_ is Play mode's own history (see Draw).
+	history_.CollectCreated(out);
+}
+
 // ------------------------------------------------------------- editor viewport ---
 
 bool st::EditorUI::GameImageWanted() const
@@ -2966,6 +3008,13 @@ void st::EditorUI::RenderEditorView(float dt)
 
 	if (debug_.gameCamera)
 		QueueCameraFrustum(wi::scene::GetCamera(), XMFLOAT4(1.0f, 0.85f, 0.2f, 1.0f));
+
+	if (debug_.xrHead)
+	{
+		CameraComponent headset;
+		if (st::xr::XRSystem::Get().HeadCamera(headset, 3.0f))
+			QueueCameraFrustum(headset, XMFLOAT4(0.3f, 0.9f, 1.0f, 1.0f));
+	}
 
 	if (debug_.selection)
 		QueueSelectionHighlight(wi::scene::GetScene(), selectionHighlight_);
@@ -3391,7 +3440,7 @@ bool st::EditorUI::SaveTemplate(wi::scene::Scene& scene, Entity root, const std:
     if (st::dev::MirrorToSource(path, &sourceCopy))
         wi::backlog::post("Editor: dev build - also saved to " + sourceCopy);
     if (app_ != nullptr)
-        app_->Resources().InvalidateLooseTemplates();
+        app_->Resources().InvalidateLooseFiles();
     return true;
 }
 

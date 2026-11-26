@@ -332,6 +332,20 @@ std::string st::EditorHistory::RedoLabel() const
 	return redo_.empty() ? std::string() : redo_.back().label;
 }
 
+void st::EditorHistory::CollectCreated(std::unordered_set<wi::ecs::Entity>& out) const
+{
+	for (const Step& step : undo_)
+	{
+		if (step.kind != Step::Kind::Entity)
+			continue;
+		for (size_t i = 0; i < step.entities.size() && i < step.existedBefore.size() && i < step.existedAfter.size(); ++i)
+		{
+			if (!step.existedBefore[i] && step.existedAfter[i])
+				out.insert(step.entities[i]);
+		}
+	}
+}
+
 void st::EditorHistory::Clear()
 {
 	pending_ = Step{};

@@ -862,6 +862,15 @@ namespace wi::renderer
 		const VolumetricCloudResources& res,
 		wi::graphics::CommandList cmd
 	);
+	// SIMTARY: fill res's cloud buffer for THIS frame from another view's finished one (the
+	//	other eye of a stereo pair), looked up by direction - both eyes then see the same cloud.
+	//	sourceVP = the source view's view-projection. Camera CB must be this view's.
+	void Postprocess_VolumetricClouds_Stereo(
+		const VolumetricCloudResources& res,
+		const VolumetricCloudResources& source,
+		const XMFLOAT4X4& sourceVP,
+		wi::graphics::CommandList cmd
+	);
 	void VolumetricClouds_Capture(
 		const wi::scene::Scene& scene,
 		wi::graphics::CommandList cmd

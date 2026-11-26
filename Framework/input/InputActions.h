@@ -69,7 +69,19 @@ enum class Source : uint8_t {
 	TouchPosition, // primary touch position (logical pixels), as a Vector2
 	TouchDelta,    // primary touch motion this frame, as a Vector2
 	TouchPress,    // any touch down
+	GamepadGyro,   // pad rotation rate, Vector2 (yaw right, pitch up), rad/s - input/Motion.h
+	GamepadTilt,   // pad tilt from its recentred pose, Vector2 (roll right, pitch forward), -1..1
+	XRController,  // a VR hand controller through OpenXR actions (xr/XRSystem.h): see XRInput
 };
+
+// What an XRController binding reads. Trigger / Squeeze 0..1, buttons 0 / 1, Stick a Vector2,
+//	Tilt a Vector2 (roll right, tip forward) and TiltRight / TiltForward / Twist scalars, all
+//	-1..1 at +-motion::Settings::tiltRange from the controller's recentred pose.
+enum class XRInput : uint8_t { Trigger, Squeeze, Stick, StickClick, Primary, Secondary, Menu,
+                               Tilt, TiltRight, TiltForward, Twist };
+
+// Which half of a Vector2 motion source a SCALAR binding reads (Gyro()/Tilt() builders).
+enum class MotionComponent : uint8_t { Both, X, Y };
 
 enum class GamepadAxis : uint8_t { LeftX, LeftY, RightX, RightY, TriggerL, TriggerR };
 enum class Stick : uint8_t { Left, Right };
@@ -91,6 +103,11 @@ struct Binding {
 	GamepadAxis axis = GamepadAxis::LeftX;
 	// Source::GamepadStick
 	Stick       stick = Stick::Left;
+	// Source::GamepadGyro / GamepadTilt
+	MotionComponent motion = MotionComponent::Both;
+	// Source::XRController
+	uint8_t xrHand = 1;            // 0 left, 1 right
+	XRInput xrInput = XRInput::Trigger;
 
 	Part  part   = Part::Value;
 	float scale  = 1.0f;   // processor: multiply
@@ -151,6 +168,15 @@ public:
 	ActionBuilder& StickBinding(Stick s, float scale = 1.0f);
 	// One gamepad axis (a stick axis or a trigger) as a scalar.
 	ActionBuilder& Axis(GamepadAxis a, float scale = 1.0f, Part part = Part::Value);
+
+	// Pad motion (DualSense / DS4 / Switch Pro gyro + accelerometer, input/Motion.h). Both
+	//	read 0 unless motion::Get().mode says Look (Gyro) or Steer (Tilt). Component X/Y
+	//	feeds a scalar action (Tilt(1, MotionComponent::X) on "Roll").
+	ActionBuilder& Gyro(float scale = 1.0f, MotionComponent c = MotionComponent::Both, Part part = Part::Value);
+	// A VR hand controller (OpenXR actions; any device the runtime binds - PS Move through
+	//	PSMoveServiceEx too). hand 0 = left, 1 = right.
+	ActionBuilder& XR(int hand, XRInput input, float scale = 1.0f, Part part = Part::Value);
+	ActionBuilder& Tilt(float scale = 1.0f, MotionComponent c = MotionComponent::Both, Part part = Part::Value);
 
 	// Pointer motion this frame, in pixels, as a Vector2. Zero unless the cursor is
 	//	captured - st::InputSystem owns SDL relative mouse mode and publishes the delta.

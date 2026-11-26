@@ -60,6 +60,7 @@
 #include "imuieditor.h"
 
 #include <memory>
+#include <unordered_set>
 #include <vector>
 #include <mutex>
 #include <string>
@@ -85,6 +86,8 @@ public:
     // the frame's cost - the Editor Viewport is a whole second render of the scene.
     // True whenever the editor is closed or has not drawn for a frame (DevUI hidden).
     bool GameImageWanted() const;
+    // Entities made BY THE USER through the editor while playing: "Save State" keeps them.
+    void CollectPlayCreated(std::unordered_set<wi::ecs::Entity>& out) const;
     // The Game Viewport's game image this frame (screen pixels); false when the panel is
     // not showing it. `hovered`: the pointer is on the image.
     bool GameImage(ImVec2& pos, ImVec2& size, bool& hovered) const
@@ -374,6 +377,7 @@ private:
     struct DebugDraw {
         bool cameras       = true;  // wireframe frustum per CameraComponent - on by default
         bool gameCamera    = true;  // the ACTIVE game camera, which is not a scene component
+        bool xrHead = true;      // headset view frustum + angles (VR session only)
         bool colliders     = false;
         bool emitters      = false;
         bool envProbes     = false;

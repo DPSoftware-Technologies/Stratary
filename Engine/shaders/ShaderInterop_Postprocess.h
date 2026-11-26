@@ -151,9 +151,11 @@ enum TONEMAP_MODE
 	TONEMAP_MODE_FILMIC = 6,
 	TONEMAP_MODE_REINHARD_EXTENDED = 7,
 };
+// 12 dwords at most: that is all WICKED_ENGINE_DEFAULT_ROOTSIGNATURE declares (globals.hlsli).
+//	Going over draws nothing on DX12 while Vulkan still works. The output size is therefore
+//	read from the output texture in the shader instead of being pushed.
 struct PushConstantsTonemap
 {
-	float2 resolution_rcp;
 	uint2 exposure_brightness_contrast_saturation;
 
 	int texture_input;
@@ -168,8 +170,6 @@ struct PushConstantsTonemap
 
 	float white_point; // Extended Reinhard: smallest luminance that maps to pure white
 	float padding0;
-	float padding1;
-	float padding2;
 };
 
 struct PostprocessTileStatistics

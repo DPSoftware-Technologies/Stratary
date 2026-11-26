@@ -250,7 +250,7 @@ void AssetExplorer::RowDragSource (const Row& row) {
     AssetPayload payload;
     payload.id   = row.id;
     payload.type = row.type;
-    std::snprintf(payload.path, sizeof(payload.path), "%s", row.path.c_str());
+    std::snprintf(payload.path, sizeof(payload.path), "%s", DragPath(row).c_str());
     ImGui::SetDragDropPayload(SIMTARY_ASSET_PAYLOAD, &payload, sizeof(payload));
     ImGui::TextUnformatted(row.path.c_str());
     if (payload.IsTemplate())   ImGui::TextDisabled("drop on the viewport to place it under the cursor");

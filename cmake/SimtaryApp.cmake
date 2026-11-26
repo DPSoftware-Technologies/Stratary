@@ -1338,6 +1338,21 @@ function(simtary_pack_assets)
     set(_pack_dir  $<TARGET_FILE_DIR:${PACK_TARGET}>/assets/${PACK_PACK_SUBDIR})
     set(_scene_dir $<TARGET_FILE_DIR:${PACK_TARGET}>/assets/${PACK_SCENE_SUBDIR})
 
+    # Mobile packs halve oversized images at pack time (stpack --max-image-size): a phone
+    # decodes every image to RGBA8, so a 4K texture costs ~85 MB of GPU memory there, and
+    # the APK carries the pack. 0 = off (desktop).
+    if (ANDROID)
+        set(_max_image_default 1024)
+    else()
+        set(_max_image_default 0)
+    endif()
+    set(SIMTARY_PACK_MAX_IMAGE_SIZE ${_max_image_default} CACHE STRING
+        "Pack-time image size cap in pixels (0 = keep originals); Android defaults to 1024")
+    set(_shrink_args "")
+    if (SIMTARY_PACK_MAX_IMAGE_SIZE GREATER 0)
+        set(_shrink_args --max-image-size ${SIMTARY_PACK_MAX_IMAGE_SIZE})
+    endif()
+
     add_custom_command(
         OUTPUT ${_stamp}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_pack_dir}
@@ -1350,6 +1365,7 @@ function(simtary_pack_assets)
                 --name ${PACK_NAME}
                 --part-size ${PACK_PART_SIZE}
                 --level ${PACK_LEVEL}
+                ${_shrink_args}
         COMMAND ${CMAKE_COMMAND} -E touch ${_stamp}
         DEPENDS ${_pack_inputs} stpack
         COMMENT "Packing ${PACK_TARGET} content -> ${PACK_PACK_SUBDIR}/${PACK_NAME}.strd + .stafp<N>, maps -> ${PACK_SCENE_SUBDIR}/*.stsd"
@@ -1379,6 +1395,7 @@ function(simtary_pack_assets)
                 --name ${PACK_NAME}
                 --part-size ${PACK_PART_SIZE}
                 --level ${PACK_LEVEL}
+                ${_shrink_args}
         COMMAND ${CMAKE_COMMAND} -E touch ${_stamp}
         DEPENDS stpack
         COMMENT "Re-packing ${PACK_TARGET} content from scratch"

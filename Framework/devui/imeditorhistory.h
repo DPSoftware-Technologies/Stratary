@@ -38,6 +38,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_set>
 
 namespace wi::scene { struct Scene; struct TransformComponent; }
 
@@ -112,6 +113,9 @@ public:
     wi::ecs::Entity Redo(wi::scene::Scene& scene);
 
     void Clear();
+
+    // Every entity a step on the undo stack created.
+    void CollectCreated(std::unordered_set<wi::ecs::Entity>& out) const;
 
     // Bumped by every push, undo and redo. Compare against a value taken at save time to
     // tell whether there are unsaved edits (the template preview's "*").

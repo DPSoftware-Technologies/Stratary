@@ -13,7 +13,9 @@
 #include "ui/UIComponents.h"
 #include "ui/UISystem.h"
 #include "io/asset/AssetSystem.h"
+#include "io/ApkFiles.h"
 #include "input/InputSystem.h"
+#include "input/TouchControls.h"
 #include "dev/DevBuild.h"
 #include "SubWinStatus.h"
 #include "wiBacklog.h"
@@ -30,6 +32,10 @@
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <pthread.h>
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <unwind.h>
 #endif
 
 #ifdef _WIN32
@@ -107,9 +113,19 @@ void RelaunchSelf(int argc, char* argv[]) {
 // stdout/stderr go nowhere on Android. Everything the engine prints - printf, the
 // backlog's DebugOut (std::cout/cerr) - is pushed through a pipe and out to logcat
 // under the tag "Simtary", one line per entry: `adb logcat -s Simtary`.
+//
+// Every line is ALSO appended to <files>/last_run.log, because a phone without Developer
+// options has no logcat to read. MilistryActivity picks that file up on the next launch
+// when the previous run died, and offers it through the share sheet.
+int g_runLogFd = -1;
+
 void RedirectStdioToLogcat() {
     static int pipeFds[2] = { -1, -1 };
     if (pipeFds[0] != -1) return;
+    if (const char* dir = SDL_AndroidGetExternalStoragePath()) {
+        const std::string logPath = std::string(dir) + "/last_run.log";
+        g_runLogFd = ::open(logPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    }
     setvbuf(stdout, nullptr, _IOLBF, 0);
     setvbuf(stderr, nullptr, _IONBF, 0);
     if (pipe(pipeFds) != 0) return;
@@ -124,6 +140,10 @@ void RedirectStdioToLogcat() {
             for (ssize_t i = 0; i < n; ++i) {
                 if (buffer[i] == '\n') {
                     __android_log_write(ANDROID_LOG_INFO, "Simtary", line.c_str());
+                    if (g_runLogFd >= 0) {
+                        line.push_back('\n');
+                        (void)::write(g_runLogFd, line.data(), line.size());
+                    }
                     line.clear();
                 } else {
                     line += buffer[i];
@@ -133,6 +153,70 @@ void RedirectStdioToLogcat() {
         return nullptr;
     }, nullptr);
     pthread_detach(reader);
+}
+
+// A native crash on a phone with no logcat access would leave nothing behind, so the
+// fatal signals also write the signal, the faulting address and a backtrace into
+// last_run.log before handing over to whatever handler was there before (sentry's
+// in-process backend). Frames are "libmain.so + offset (symbol)": the offsets symbolise
+// against the unstripped build/android_arm64/Release/libmain.so with llvm-addr2line.
+// Not strictly async-signal-safe (dladdr, snprintf), which is acceptable for a process
+// that is about to die anyway.
+struct sigaction g_previousActions[NSIG];
+
+void WriteRaw(const char* text) {
+    if (g_runLogFd >= 0) (void)::write(g_runLogFd, text, strlen(text));
+    __android_log_write(ANDROID_LOG_FATAL, "Simtary", text);
+}
+
+_Unwind_Reason_Code CrashFrame(_Unwind_Context* context, void* arg) {
+    int* depth = static_cast<int*>(arg);
+    const uintptr_t pc = _Unwind_GetIP(context);
+    if (pc == 0 || (*depth)++ >= 48) return _URC_END_OF_STACK;
+    char line[512];
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname) {
+        const char* lib = strrchr(info.dli_fname, '/');
+        lib = lib ? lib + 1 : info.dli_fname;
+        const uintptr_t offset = pc - reinterpret_cast<uintptr_t>(info.dli_fbase);
+        snprintf(line, sizeof(line), "  #%02d %s + 0x%zx (%s)\n", *depth - 1, lib, static_cast<size_t>(offset),
+                 info.dli_sname ? info.dli_sname : "?");
+    } else {
+        snprintf(line, sizeof(line), "  #%02d pc 0x%zx\n", *depth - 1, static_cast<size_t>(pc));
+    }
+    WriteRaw(line);
+    return _URC_NO_REASON;
+}
+
+void OnFatalSignal(int sig, siginfo_t* info, void* ucontext) {
+    char head[160];
+    snprintf(head, sizeof(head), "FATAL SIGNAL %d (%s) code %d fault address %p\n", sig, strsignal(sig),
+             info ? info->si_code : 0, info ? info->si_addr : nullptr);
+    WriteRaw(head);
+    int depth = 0;
+    _Unwind_Backtrace(&CrashFrame, &depth);
+    if (g_runLogFd >= 0) fsync(g_runLogFd);
+
+    // Hand over: the previous handler if there was one, else the default action.
+    const struct sigaction& previous = g_previousActions[sig];
+    if ((previous.sa_flags & SA_SIGINFO) && previous.sa_sigaction) {
+        previous.sa_sigaction(sig, info, ucontext);
+    } else if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler) {
+        previous.sa_handler(sig);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+void InstallAndroidCrashLog() {
+    const int signals[] = { SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGTRAP };
+    for (int sig : signals) {
+        struct sigaction action {};
+        action.sa_sigaction = &OnFatalSignal;
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&action.sa_mask);
+        sigaction(sig, &action, &g_previousActions[sig]);
+    }
 }
 
 // Every path the engine uses is relative ("assets/...", "shaders/spirv/..."), so the
@@ -163,6 +247,7 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
 #ifdef __ANDROID__
     RedirectStdioToLogcat();
     EnterAndroidDataFolder();
+    st::apk::Init();   // after the chdir: it strips the working directory from paths
 #endif
     // Command line first. It used to be parsed after SetWindow(), which is AFTER the
     // graphics device is created - so "vulkan", "dx12", "debugdevice" and the GPU
@@ -250,7 +335,9 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
             return 1;
         }
     }
-    if (st::AssetSystem::Get().MountCount() > 0) st::AssetSystem::Get().Install();
+    // Android also needs the override with nothing mounted: shaders and loose maps come
+    // out of the APK through it (Framework/io/ApkFiles.h).
+    if (st::AssetSystem::Get().MountCount() > 0 || st::apk::Available()) st::AssetSystem::Get().Install();
 
     // The first thing on screen: everything after this takes time. Needs the packs (the image
     // is in them) and decides how the game window below is created.
@@ -258,6 +345,10 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
 
     printf("Starting crash reporter.\n");
     st::crash::Init(argv[0], config.name.c_str());
+#ifdef __ANDROID__
+    // After sentry: ours runs first and then chains to its in-process handler.
+    InstallAndroidCrashLog();
+#endif
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--testcrash") == 0 || strcmp(argv[i], "testcrash") == 0) {
@@ -290,6 +381,10 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
     }
 #ifdef __ANDROID__
     windowFlags |= SDL_WINDOW_FULLSCREEN; // the activity's surface is the whole screen
+    // A RESIZABLE window with no orientation hint makes SDL ask Android for "any
+    // orientation", which overrides the manifest's sensorLandscape: a phone held upright
+    // ran the game in portrait. Both landscapes, following the sensor.
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
 #endif
     // A Hurricanes run (--renderer=hurricanes) gives the window to Filament, not to Wicked's
     // device, so it is a plain window whatever the saved backend says.
@@ -500,6 +595,32 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
                 && st::ui::UISystem::Get().WantsKeyboard()
                 && st::ui::UISystem::Get().HandleSdlEvent(event))
                 continue;
+
+            // On-screen touch controls: they own the fingers they took, and SDL's touch-as-mouse
+            // copies of those touches must not also orbit cameras or click the world.
+            if (st::input::TouchControls::Get().Enabled()) {
+                if ((event.type == SDL_MOUSEMOTION && event.motion.which == SDL_TOUCH_MOUSEID) ||
+                    ((event.type == SDL_MOUSEBUTTONDOWN || event.type == SDL_MOUSEBUTTONUP) && event.button.which == SDL_TOUCH_MOUSEID) ||
+                    (event.type == SDL_MOUSEWHEEL && event.wheel.which == SDL_TOUCH_MOUSEID)) {
+                    if (!application.IsDevUIVisible()) continue;
+                }
+                st::input::TouchControls::Get().HandleEvent(event);
+            }
+
+#ifdef __ANDROID__
+            // No F1 on a phone: a THIRD finger landing toggles the DevUI (once per gesture -
+            // re-armed when every finger has lifted).
+            if (config.devUI != st::DevUIMode::Disabled
+                && (event.type == SDL_FINGERDOWN || event.type == SDL_FINGERUP)) {
+                static bool threeFingerArmed = true;
+                const int fingers = SDL_GetNumTouchFingers(event.tfinger.touchId);
+                if (event.type == SDL_FINGERDOWN && fingers >= 3 && threeFingerArmed) {
+                    threeFingerArmed = false;
+                    application.ToggleDevUI();
+                }
+                if (event.type == SDL_FINGERUP && fingers <= 1) threeFingerArmed = true;
+            }
+#endif
 
             // Developer-tooling toggle. Checked before the capture guard below, not just
             // before the project hook: with an editor panel focused the guard swallows every

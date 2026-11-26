@@ -198,8 +198,10 @@ float3 ReinhardExtended(float3 color, float white_point)
 [numthreads(POSTPROCESS_BLOCKSIZE, POSTPROCESS_BLOCKSIZE, 1)]
 void main(uint3 DTid : SV_DispatchThreadID)
 {
-	float2 uv = (DTid.xy + 0.5) * tonemap_push.resolution_rcp;
-	
+	float2 output_size;
+	bindless_rwtextures[descriptor_index(tonemap_push.texture_output)].GetDimensions(output_size.x, output_size.y);
+	float2 uv = (DTid.xy + 0.5) / output_size;
+
 	if(!GetCamera().is_uv_inside_scissor(uv)) // Note: uv scissoring is used because this supports upscaled resolution (FSR 2)
 		return;
 	

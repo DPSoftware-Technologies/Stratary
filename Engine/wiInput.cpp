@@ -77,6 +77,8 @@ namespace wi::input
 	std::deque<float> mouse_scroll_events;
 	std::deque<XMFLOAT2> mouse_move_events;
 	bool injected_buttons[BUTTON_ENUM_SIZE] = {}; // SIMTARY: see InjectButton
+	ControllerState virtual_pad;                  // SIMTARY: see SetVirtualController
+	bool virtual_pad_active = false;
 
 #ifdef SDL2
 	static SDL_Cursor* cursor_table_original[] = {
@@ -574,6 +576,24 @@ namespace wi::input
 				//	last read, so a pad that drops out leaves the player walking.
 				controller.state = ControllerState();
 			}
+		}
+
+		// SIMTARY: on-screen touch controls, merged into player 0.
+		if (virtual_pad_active)
+		{
+			if (controllers.empty())
+			{
+				Controller& c = controllers.emplace_back();
+				c.deviceType = Controller::DISCONNECTED;
+				c.deviceIndex = -1;
+			}
+			ControllerState& st = controllers[0].state;
+			auto larger = [](XMFLOAT2 a, XMFLOAT2 b) { return (b.x * b.x + b.y * b.y > a.x * a.x + a.y * a.y) ? b : a; };
+			st.buttons |= virtual_pad.buttons;
+			st.thumbstick_L = larger(st.thumbstick_L, virtual_pad.thumbstick_L);
+			st.thumbstick_R = larger(st.thumbstick_R, virtual_pad.thumbstick_R);
+			st.trigger_L = std::max(st.trigger_L, virtual_pad.trigger_L);
+			st.trigger_R = std::max(st.trigger_R, virtual_pad.trigger_R);
 		}
 
 		for (auto iter = inputs.begin(); iter != inputs.end();)
@@ -1284,6 +1304,18 @@ namespace wi::input
 		return double_click;
 	}
 
+	bool GetMotion(int playerindex, XMFLOAT3* gyro, XMFLOAT3* accel)
+	{
+		if (playerindex < 0 || playerindex >= (int)controllers.size())
+			return false;
+		const ControllerState& state = controllers[playerindex].state;
+		if (!state.has_motion)
+			return false;
+		if (gyro != nullptr) *gyro = state.gyro;
+		if (accel != nullptr) *accel = state.accel;
+		return true;
+	}
+
 	XMFLOAT4 GetAnalog(GAMEPAD_ANALOG analog, int playerindex)
 	{
 		if (playerindex < (int)controllers.size())
@@ -1885,6 +1917,12 @@ namespace wi::input
 		return "";
 	}
 
+
+	void SetVirtualController(const ControllerState* state)
+	{
+		virtual_pad_active = state != nullptr;
+		virtual_pad = state != nullptr ? *state : ControllerState();
+	}
 
 	void InjectButton(BUTTON button, bool down)
 	{

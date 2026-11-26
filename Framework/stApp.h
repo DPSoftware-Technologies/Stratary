@@ -28,6 +28,7 @@
 #include "scene/DayNight.h"
 #include "scene/PlayControl.h"
 #include "scene/SceneSnapshot.h"
+#include <unordered_set>
 #include "ZmqHandler.h"
 #include "devui/imbacklog.h"
 #include "devui/imgraphicsettings.h"
@@ -416,6 +417,10 @@ private:
     // Edit / Play mode (PlayControl). The snapshot Play mode is restored from, and the
     //	daylight clock, which lives outside the scene.
     st::SceneSnapshot playSnapshot_;
+    // The scene's own entities when this Play began (or when it loaded, for a game launched
+    //	playing): what "Save State" keeps, plus what the editor created since.
+    std::unordered_set<wi::ecs::Entity> playBaseline_;
+    void RecordPlayBaseline();
     float            playDayTime_ = 12.0f;
     bool             startInEdit_ = false;   // --edit: open the editor in Edit mode on frame 1
     void ApplyPlayModeTransition();

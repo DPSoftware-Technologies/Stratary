@@ -38,7 +38,8 @@
 // steps the world frozen (st::StepSceneFrozen), and native components are built for the
 // inspector but never started. Play() / Step() from Edit mode enter Play mode, and st::App
 // takes a st::SceneSnapshot first; Stop() goes back to Edit mode and the snapshot is put
-// back - whatever happened while playing is gone, exactly as in Unity. A game that was
+// back - whatever happened while playing is gone, exactly as in Unity (StopAndKeep(), the
+// "Save State" button, keeps it instead). A game that was
 // LAUNCHED playing has no snapshot; its Stop() reloads the scene from its file instead.
 // Mode changes are requests: st::App applies them through ConsumeTransition() at the top
 // of a frame, never in the middle of an ImGui frame or a scene update.
@@ -74,12 +75,15 @@ public:
     bool IsEditing () const { return editing_; }
     // Back to Edit mode; no-op while editing.
     void Stop ();
+    // "Save State": back to Edit mode, KEEPING what changed while playing (in memory; the
+    // file is written by a normal save). Runtime-spawned objects still go.
+    void StopAndKeep ();
     // Play <-> Edit, the F5 key.
     void TogglePlayMode () { if (editing_) Play(); else Stop(); }
     // Before the first frame: start in Edit mode (--edit).
     void StartInEditMode () { editing_ = true; }
 
-    enum class Transition { None, EnterPlay, EnterEdit, Restart };
+    enum class Transition { None, EnterPlay, EnterEdit, EnterEditKeep, Restart };
     // st::App only: the pending mode change, applied now. The mode flips as it is taken.
     Transition ConsumeTransition ();
     // Pause <-> whichever running mode was last used, so toggling out of a pause does

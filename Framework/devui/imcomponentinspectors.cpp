@@ -1,4 +1,5 @@
 #include "imcomponentinspectors.h"
+#include "scene/CameraManager.h"
 
 #include "imcomponents.h"
 #include "imassets.h"
@@ -1807,6 +1808,18 @@ void DrawCamera(Scene& scene, Entity e, st::EditorHistory* history)
 	const Edits track{ scene, e, history };
 
 	bool dirty = false;
+
+	// The game looks through the main camera (st::CameraManager).
+	if (st::CameraManager::MainEntity(scene) == e)
+	{
+		ImGui::TextColored(ImVec4(0.55f, 1.0f, 0.55f, 1.0f), "Main camera");
+	}
+	else if (ImGui::Button("Set as main camera"))
+	{
+		if (history != nullptr) history->BeginEntity(scene, e, "Set Main Camera");
+		st::CameraManager::SetMain(scene, e);
+		if (history != nullptr) history->Commit(scene);
+	}
 
 	bool ortho = c->IsOrtho();
 	if (ImGui::Checkbox("Orthographic", &ortho)) c->SetOrtho(ortho);

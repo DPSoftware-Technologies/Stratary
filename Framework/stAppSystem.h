@@ -15,6 +15,12 @@
 //                     editor bridge - callbacks that feed the scene this frame (EOS ticks)
 //   Update(scene, dt) every frame after the scene update, before the renderer's own effects,
 //                     in Order() - lower first
+//   RenderOverlay(ui, image, camera)  every rendered view, after its 3D, before the game UI:
+//                     2D drawn onto that view's final image through st::render::Draw2D
+//                     (Begin/End is the system's own) - HUDs, sights. Called for the game
+//                     path (game camera) AND for each VR eye (that eye's camera), so anything
+//                     placed in the world must project with `camera`, not GetCamera().
+//                     Not while the game path is off (editor hides the Game Viewport).
 //   SettingsGUI()     a section in Graphics Settings > Content (DevUI)
 //   SaveTo(tag)       on exit, before Shutdown
 //   Shutdown()        on exit, in reverse order, while the graphics device still exists
@@ -30,6 +36,8 @@
 #include <vector>
 
 namespace wi::scene { struct Scene; }
+namespace st::render { class Draw2D; class TextureObject; }
+namespace wi::scene { struct CameraComponent; }
 
 namespace st {
 
@@ -54,6 +62,8 @@ struct AppSystem {
     virtual void Start (const AppInfo& /*info*/) {}
     virtual void PreUpdate (float /*dt*/) {}
     virtual void Update (wi::scene::Scene& /*scene*/, float /*dt*/) {}
+    virtual void RenderOverlay (st::render::Draw2D& /*ui*/, const st::render::TextureObject& /*image*/,
+                                const wi::scene::CameraComponent& /*camera*/) {}
     virtual void SettingsGUI () {}
     virtual void LoadFrom (const nbt::Tag& /*in*/) {}
     virtual void SaveTo (nbt::Tag& /*out*/) const {}
@@ -71,6 +81,8 @@ void InitAll (GameRenderPath& gamePath);
 void StartAll (const AppInfo& info);
 void PreUpdateAll (float dt);
 void UpdateAll (wi::scene::Scene& scene, float dt);
+void RenderOverlayAll (st::render::Draw2D& ui, const st::render::TextureObject& image,
+                       const wi::scene::CameraComponent& camera);
 void LoadAll ();
 void SaveAll ();
 void ShutdownAll ();

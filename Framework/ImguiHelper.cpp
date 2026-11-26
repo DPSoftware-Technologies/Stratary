@@ -1,4 +1,7 @@
 #include "stApp.h"
+#include "input/TouchControls.h"
+
+#include <algorithm>
 
 st::ImGui_Impl_Data* st::App::ImGui_GetBackendData() {
     return ImGui::GetCurrentContext()
@@ -112,6 +115,19 @@ void st::App::ImguiInit(SDL_Window *window) {
     colors[ImGuiCol_NavHighlight]         = RGBA(120, 220, 120);
     colors[ImGuiCol_NavWindowingHighlight]= RGBA(255, 255, 255);
 
+#ifdef __ANDROID__
+    // A phone panel is ~400 dpi: ImGui's 13 px font at 1:1 is unreadable and its widgets are
+    // too small to touch. Scale by Android's density (dpi / 160), a little under 1:1 so the
+    // DevUI still fits a landscape phone.
+    float ddpi = 0.0f;
+    if (window != nullptr && SDL_GetDisplayDPI(SDL_GetWindowDisplayIndex(window), &ddpi, nullptr, nullptr) == 0 && ddpi > 0.0f) {
+        const float scale = std::max(1.0f, ddpi / 160.0f * 0.8f);
+        style.ScaleAllSizes(scale);
+        style.TouchExtraPadding = ImVec2(4.0f * scale, 4.0f * scale);
+        io.FontGlobalScale = scale;
+    }
+#endif
+
     ImGui_Impl_Data* bd = IM_NEW(ImGui_Impl_Data)();
     io.BackendRendererUserData = (void*)bd;
 
@@ -142,6 +158,9 @@ void st::App::ImguiUpdate() {
 
     // Developer tooling first, so game UI and the loading screen draw over it.
     if (IsDevUIVisible()) DevUIRender();
+
+    // On-screen gamepad (touch screens): off while the DevUI's panels need the touches.
+    st::input::TouchControls::Get().Update(!IsDevUIVisible());
 
     // The active scene: game-facing UI always, dev-only panels only with DevUI up.
     sceneManager.OnGUI();

@@ -1654,7 +1654,18 @@ namespace wi
 					cmd
 				);
 
-				if (scene->weather.IsVolumetricClouds())
+				if (scene->weather.IsVolumetricClouds() && cloudStereoSource != nullptr && cloudStereoSource->camera != nullptr &&
+					cloudStereoSource->volumetriccloudResources.texture_reproject[0].IsValid())
+				{
+					// SIMTARY: second eye - the first eye's clouds, by direction.
+					wi::renderer::Postprocess_VolumetricClouds_Stereo(
+						volumetriccloudResources,
+						cloudStereoSource->volumetriccloudResources,
+						cloudStereoSource->camera->VP,
+						cmd
+					);
+				}
+				else if (scene->weather.IsVolumetricClouds())
 				{
 					wi::renderer::Postprocess_VolumetricClouds(
 						volumetriccloudResources,

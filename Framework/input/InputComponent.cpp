@@ -23,6 +23,11 @@ void InputComponent::SwitchMap(const std::string& name) {
 	boundMap_ = actionMap;
 }
 
+void InputComponent::OnDisable() {
+	runtime_ = st::input::ActionRuntime();   // action indices stay valid: Compute re-binds
+	boundMap_.clear();
+}
+
 void InputComponent::Compute(float dt) {
 	// Re-bind when the map or the player slot was changed - by SwitchMap, by the
 	//	inspector, or by a map that only got registered after this component started

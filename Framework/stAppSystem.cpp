@@ -43,6 +43,11 @@ void UpdateAll (wi::scene::Scene& scene, float dt) {
     for (AppSystem* s : Systems()) s->Update(scene, dt);
 }
 
+void RenderOverlayAll (st::render::Draw2D& ui, const st::render::TextureObject& image,
+                       const wi::scene::CameraComponent& camera) {
+    for (AppSystem* s : Systems()) s->RenderOverlay(ui, image, camera);
+}
+
 void LoadAll () {
     for (AppSystem* s : Systems()) s->LoadFrom(st::SettingsManager::Get().SubCompound(s->Name()));
 }

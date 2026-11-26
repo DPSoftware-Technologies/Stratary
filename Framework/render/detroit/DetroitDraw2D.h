@@ -25,6 +25,8 @@ public:
     void SetScissor (const XMFLOAT4& ltrb) override;
     void DrawImage (const ImageDraw& image) override;
     void DrawString (const TextDraw& text) override;
+    void DrawTriangles (const Vertex2D* vertices, size_t vertexCount, const int* indices,
+                        size_t indexCount, const TextureObject* texture, const XMFLOAT4X4& toTarget) override;
     void DrawGeometry (const GeometryObject& geometry, const TextureObject* texture,
                        const XMFLOAT4X4& toTarget) override;
 

@@ -23,6 +23,22 @@
 #define NOSPARSE
 #endif // __APPLE__
 
+// SIMTARY: phones. Most mobile GPUs have no sparse residency and none sample BC, so the
+//	virtual texture is written UNCOMPRESSED (RGBA8, linear) straight into a smaller atlas
+//	that is also the compute shader's UAV - no raw-block texture, no block copies. The
+//	shader side is SIMTARY_MOBILE in terrainVirtualTextureUpdateCS.hlsl (spirv_mobile set).
+//	4 maps x 4096^2 x RGBA8 = 256 MB.
+#ifdef __ANDROID__
+#define NOSPARSE
+#define SIMTARY_TERRAIN_VT_UNCOMPRESSED
+#endif // __ANDROID__
+
+#ifdef SIMTARY_TERRAIN_VT_UNCOMPRESSED
+#define TERRAIN_VT_OUTPUT(map) (map).texture
+#else
+#define TERRAIN_VT_OUTPUT(map) (map).texture_raw_block
+#endif
+
 using namespace wi::ecs;
 using namespace wi::scene;
 using namespace wi::graphics;
@@ -1639,7 +1655,10 @@ namespace wi::terrain
 
 			if (!atlas.IsValid())
 			{
-#ifdef NOSPARSE
+#if defined(SIMTARY_TERRAIN_VT_UNCOMPRESSED)
+				const uint32_t physical_width = 4096u;
+				const uint32_t physical_height = 4096u;
+#elif defined(NOSPARSE)
 				// Try to account for memory increase in no-sparse mode, reduce atlas size:
 				const uint32_t physical_width = 16384u;
 				const uint32_t physical_height = 8192u;
@@ -1689,10 +1708,23 @@ namespace wi::terrain
 						break;
 					}
 
+#ifdef SIMTARY_TERRAIN_VT_UNCOMPRESSED
+					// Linear RGBA8 for every map (the shader skips the sRGB curve), writable.
+					desc.format = Format::R8G8B8A8_UNORM;
+					desc.bind_flags |= BindFlag::UNORDERED_ACCESS;
+#endif // SIMTARY_TERRAIN_VT_UNCOMPRESSED
+
 					bool success = device->CreateTexture(&desc, nullptr, &atlas.maps[map_type].texture);
 					assert(success);
 					device->SetName(&atlas.maps[map_type].texture, "VirtualTextureAtlas::texture");
 
+#ifdef SIMTARY_TERRAIN_VT_UNCOMPRESSED
+					{
+						const int uav = device->CreateSubresource(&atlas.maps[map_type].texture, SubresourceType::UAV, 0, 1, 0, 1);
+						assert(uav == 0);
+						(void)uav;
+					}
+#else
 					success = device->CreateTexture(&desc_raw_block, nullptr, &atlas.maps[map_type].texture_raw_block);
 					assert(success);
 					device->SetName(&atlas.maps[map_type].texture_raw_block, "VirtualTextureAtlas::texture_raw_block");
@@ -1710,6 +1742,7 @@ namespace wi::terrain
 						int subresource_index = device->CreateSubresource(&atlas.maps[map_type].texture_raw_block, SubresourceType::UAV, 0, 1, i, 1);
 						assert(subresource_index == i);
 					}
+#endif // SIMTARY_TERRAIN_VT_UNCOMPRESSED
 				}
 
 #ifndef NOSPARSE
@@ -2016,6 +2049,19 @@ namespace wi::terrain
 
 		device->EventBegin("Render Tile Regions", cmd);
 		wi::renderer::BindCommonResources(cmd);
+#ifdef SIMTARY_TERRAIN_VT_UNCOMPRESSED
+		// The atlas itself is the UAV: out of shader-read state for the length of the updates.
+		bool vtWrites = false;
+		for (const VirtualTexture* vt : virtual_textures_in_use)
+			vtWrites |= !vt->update_requests.empty();
+		if (vtWrites)
+		{
+			for (auto& map : atlas.maps)
+				if (map.texture.IsValid())
+					wi::renderer::PushBarrier(GPUBarrier::Image(&map.texture, map.texture.desc.layout, ResourceState::UNORDERED_ACCESS));
+			wi::renderer::FlushBarriers(cmd);
+		}
+#endif // SIMTARY_TERRAIN_VT_UNCOMPRESSED
 		for (const VirtualTexture* vt : virtual_textures_in_use)
 		{
 			if (vt->update_requests.empty())
@@ -2029,19 +2075,19 @@ namespace wi::terrain
 				{
 				case MaterialComponent::BASECOLORMAP:
 					device->BindComputeShader(wi::renderer::GetShader(wi::enums::CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_BASECOLORMAP), cmd);
-					push.output_texture = device->GetDescriptorIndex(&atlas.maps[MaterialComponent::BASECOLORMAP].texture_raw_block, SubresourceType::UAV);
+					push.output_texture = device->GetDescriptorIndex(&TERRAIN_VT_OUTPUT(atlas.maps[MaterialComponent::BASECOLORMAP]), SubresourceType::UAV);
 					break;
 				case MaterialComponent::NORMALMAP:
 					device->BindComputeShader(wi::renderer::GetShader(wi::enums::CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_NORMALMAP), cmd);
-					push.output_texture = device->GetDescriptorIndex(&atlas.maps[MaterialComponent::NORMALMAP].texture_raw_block, SubresourceType::UAV);
+					push.output_texture = device->GetDescriptorIndex(&TERRAIN_VT_OUTPUT(atlas.maps[MaterialComponent::NORMALMAP]), SubresourceType::UAV);
 					break;
 				case MaterialComponent::SURFACEMAP:
 					device->BindComputeShader(wi::renderer::GetShader(wi::enums::CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_SURFACEMAP), cmd);
-					push.output_texture = device->GetDescriptorIndex(&atlas.maps[MaterialComponent::SURFACEMAP].texture_raw_block, SubresourceType::UAV);
+					push.output_texture = device->GetDescriptorIndex(&TERRAIN_VT_OUTPUT(atlas.maps[MaterialComponent::SURFACEMAP]), SubresourceType::UAV);
 					break;
 				case MaterialComponent::EMISSIVEMAP:
 					device->BindComputeShader(wi::renderer::GetShader(wi::enums::CSTYPE_TERRAIN_VIRTUALTEXTURE_UPDATE_EMISSIVEMAP), cmd);
-					push.output_texture = device->GetDescriptorIndex(&atlas.maps[MaterialComponent::EMISSIVEMAP].texture_raw_block, SubresourceType::UAV);
+					push.output_texture = device->GetDescriptorIndex(&TERRAIN_VT_OUTPUT(atlas.maps[MaterialComponent::EMISSIVEMAP]), SubresourceType::UAV);
 					break;
 				default:
 					assert(0);
@@ -2132,7 +2178,7 @@ namespace wi::terrain
 						);
 					}
 
-#ifdef NOSPARSE
+#if defined(NOSPARSE) && !defined(SIMTARY_TERRAIN_VT_UNCOMPRESSED)
 					push.write_offset = write_offset_original;
 					push.write_size = SVT_TILE_SIZE_PADDED / 4u;
 					NoSparseCopy nosparse;
@@ -2150,9 +2196,18 @@ namespace wi::terrain
 			vt->update_requests.clear();
 		}
 		device->Barrier(GPUBarrier::Memory(), cmd);
+#ifdef SIMTARY_TERRAIN_VT_UNCOMPRESSED
+		if (vtWrites)
+		{
+			for (auto& map : atlas.maps)
+				if (map.texture.IsValid())
+					wi::renderer::PushBarrier(GPUBarrier::Image(&map.texture, ResourceState::UNORDERED_ACCESS, map.texture.desc.layout));
+			wi::renderer::FlushBarriers(cmd);
+		}
+#endif // SIMTARY_TERRAIN_VT_UNCOMPRESSED
 		device->EventEnd(cmd);
 
-#ifdef NOSPARSE
+#if defined(NOSPARSE) && !defined(SIMTARY_TERRAIN_VT_UNCOMPRESSED)
 		device->EventBegin("Terrain - Nosparse Copies", cmd);
 		// Batch all of the Block compression copies after the region updating when sparse texture is disabled:
 		for (auto& map : atlas.maps)

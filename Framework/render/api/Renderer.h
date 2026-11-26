@@ -148,6 +148,14 @@ public:
     //	convention); the backend adds its own projection. `texture` null: untextured.
     virtual void DrawGeometry (const GeometryObject& geometry, const TextureObject* texture,
                                const XMFLOAT4X4& toTarget) = 0;
+    // Triangles used once, this frame - geometry rebuilt every frame (a HUD). The default
+    //	compiles and draws (two GPU buffers each call); Detroit uploads into per-frame GPU
+    //	memory instead, which allocates nothing - creating buffers every frame hitches.
+    virtual void DrawTriangles (const Vertex2D* vertices, size_t vertexCount, const int* indices,
+                                size_t indexCount, const TextureObject* texture, const XMFLOAT4X4& toTarget) {
+        if (GeometryRef g = CompileGeometry(vertices, vertexCount, indices, indexCount))
+            DrawGeometry(*g, texture, toTarget);
+    }
 };
 
 // ------------------------------------------------------------------------- renderer ---

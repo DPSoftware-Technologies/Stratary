@@ -17,6 +17,7 @@
 #endif
 
 #include "dev/EditorBridge.h"
+#include "scene/CameraManager.h"
 #include "dev/DevBuild.h"
 #include "dev/NetPlay.h"
 
@@ -1291,17 +1292,18 @@ void EditorBridge::RegisterAll () {
     });
 
     // play, input, camera, capture
-    Register("play", "{state=play|nophysics|pause|step|reset|stop, frames=1} - play/step from Edit mode snapshot the scene, stop puts it back",
+    Register("play", "{state=play|nophysics|pause|step|reset|stop|keep, frames=1} - play/step from Edit mode snapshot the scene, stop puts it back, keep stops and keeps the changes",
         [](const Value& a, std::string& err) {
         st::PlayControl& pc = st::PlayControl::Get();
         const std::string s = a["state"].AsString();
         if (s == "stop") pc.Stop();
+        else if (s == "keep") pc.StopAndKeep();
         else if (s == "play") pc.Play();
         else if (s == "nophysics") pc.PlayWithoutPhysics();
         else if (s == "pause") pc.Pause();
         else if (s == "step") pc.Step(int(a["frames"].AsInt(1)));
         else if (s == "reset") pc.Reset();
-        else if (!s.empty() && s != "stop") { err = "state must be play, nophysics, pause, step, reset or stop"; return Value(); }
+        else if (!s.empty()) { err = "state must be play, nophysics, pause, step, reset, stop or keep"; return Value(); }
         return Value(st::ToString(pc.State()));
     });
     Register("input.inject", "{action, value (number or [x,y]), seconds=1 (<=0 holds until input.clear)} - works while the window is unfocused",
@@ -1317,6 +1319,25 @@ void EditorBridge::RegisterAll () {
     Register("input.clear", "{} -> drop every injected input", [](const Value&, std::string&) {
         st::input::ClearInjectedActions();
         return Value(true);
+    });
+    Register("camera.main", "{id|name (make that camera main) | next: true | {}} -> the main camera entity",
+        [S](const Value& a, std::string& err) {
+        WScene& scene = S();
+        if (a["next"].AsBool()) {
+            st::CameraManager::Next(scene);
+        } else if (a.Has("id") || a.Has("name")) {
+            const Entity e = ResolveEntity(scene, a, err);
+            if (e == INVALID_ENTITY) return Value();
+            if (!st::CameraManager::SetMain(scene, e)) { err = "could not make that entity the main camera"; return Value(); }
+        }
+        Value o = Value::Object();
+        const Entity main = st::CameraManager::MainEntity(scene);
+        o.Set("id", uint64_t(main));
+        const wi::scene::NameComponent* n = scene.names.GetComponent(main);
+        o.Set("name", n != nullptr ? n->name : std::string());
+        o.Set("xr_head_rotation", st::CameraManager::XRHeadRotation(scene));
+        o.Set("xr_head_position", st::CameraManager::XRHeadPosition(scene));
+        return o;
     });
     Register("camera.get", "{} -> the game camera", [](const Value&, std::string&) {
         const wi::scene::CameraComponent& c = wi::scene::GetCamera();

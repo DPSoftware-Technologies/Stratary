@@ -5422,12 +5422,14 @@ using namespace vulkan_internal;
 				if (sh != nullptr && sh->IsValid())
 					pso_names += (pso_names.empty() ? "" : " + ") + to_internal(sh)->debug_name;
 			}
-			wilog("pso begin: %s", pso_names.c_str());
+			// Opt-in (launch argument pso_log): hundreds of lines per launch otherwise.
+			const bool pso_log = wi::arguments::HasArgument("pso_log");
+			if (pso_log) wilog("pso begin: %s", pso_names.c_str());
 			wi::Timer pso_timer;
 #endif
 			res = vulkan_check(vkCreateGraphicsPipelines(device, pipelineCache, 1, &pipelineInfo, nullptr, &internal_state->pipeline));
 #ifdef __ANDROID__
-			wilog("pso end: %s (%d ms)", pso_names.c_str(), (int)pso_timer.elapsed_milliseconds());
+			if (pso_log) wilog("pso end: %s (%d ms)", pso_names.c_str(), (int)pso_timer.elapsed_milliseconds());
 #endif
 		}
 

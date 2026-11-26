@@ -56,12 +56,16 @@ private:
         wi::ecs::Entity entity = wi::ecs::INVALID_ENTITY;
         wi::Archive     archive;
     };
-    void GatherExcluded (wi::scene::Scene& scene, std::unordered_set<wi::ecs::Entity>& out) const;
-
     std::vector<Entry> entries_;
     bool   valid_ = false;
     size_t bytes_ = 0;
 };
+
+// "Save State": leave Play mode WITHOUT restoring. Native instances are destroyed as a Stop
+// does, entities not in `keep` (spawned by the game while playing) are removed, and physics
+// bodies are thrown away so they are rebuilt from the transforms as they are now.
+// Returns the number of entities removed.
+uint32_t KeepPlayState (wi::scene::Scene& scene, const std::unordered_set<wi::ecs::Entity>& keep);
 
 // Step `scene` so it renders, without anything in it acting: physics off, every script,
 // animation, sound and video paused for the length of the call, native components left

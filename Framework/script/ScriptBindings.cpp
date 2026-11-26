@@ -27,6 +27,9 @@
 // catchable script error, never a dangling pointer. Components of C++ native classes
 // are their instance pointer, checked against the scene's instance table on each use.
 #include "script/ScriptSystem.h"
+#include "scene/CameraManager.h"
+#include "xr/XRComponents.h"
+#include "xr/XRSystem.h"
 #include "script/NetBindings.h"
 #include "scene/TemplatePool.h"
 #include "ui/UISystem.h"
@@ -35,6 +38,7 @@
 
 #include "input/InputComponent.h"
 #include "input/InputSystem.h"
+#include "script/InputBindings.h"
 #include "stApp.h"
 #include "stNativeComponent.h"
 #include "wiBacklog.h"
@@ -328,6 +332,105 @@ void Destroy (tb::Call* call, void*) {
     const Entity e = EntityOf(h);
     if (Exists(e)) SceneRef().Entity_Remove(e); // deferred by the scene while components run
 }
+
+// ---------------------------------------------------------------------------
+// Camera - st::CameraManager
+// ---------------------------------------------------------------------------
+void CameraSetMain (tb::Call* call, void*) {
+    void* h = tb::ArgObject(call, 0, kGameObject);
+    if (tb::Failed(call) || !h) { tb::ReturnBool(call, false); return; }
+    const Entity e = EntityOf(h);
+    tb::ReturnBool(call, Exists(e) && st::CameraManager::SetMain(SceneRef(), e));
+}
+
+void CameraMain (tb::Call* call, void*) {
+    tb::Return(call, ObjectValue(Kind::GameObject, st::CameraManager::MainEntity(SceneRef())));
+}
+
+// The component that supplies this entity's field of view: its Camera, unless an
+// stMainCamera says not to use it (useLens off), or an stMainCamera's own `fov`.
+wi::scene::NativeComponent* MainCameraOn (Entity e) {
+    auto it = SceneRef().nativeComponents.instances.find(e);
+    if (it == SceneRef().nativeComponents.instances.end()) return nullptr;
+    for (auto& i : it->second)
+        if (i.name == "stMainCamera" && i.component) return i.component.get();
+    return nullptr;
+}
+
+void CameraSetFov (tb::Call* call, void*) {
+    void* h = tb::ArgObject(call, 0, kGameObject);
+    const double degrees = tb::ArgFloat(call, 1);
+    if (tb::Failed(call) || !h) { tb::ReturnBool(call, false); return; }
+    const Entity e = EntityOf(h);
+    const float fov = std::clamp((float)degrees, 1.0f, 170.0f);
+    bool any = false;
+    if (wi::scene::CameraComponent* c = SceneRef().cameras.GetComponent(e)) {
+        c->fov = XMConvertToRadians(fov);
+        any = true;
+    }
+    if (wi::scene::NativeComponent* main = MainCameraOn(e)) {
+        main->SetFloat("fov", fov);
+        any = true;
+    }
+    tb::ReturnBool(call, any);
+}
+
+// Depth of field: metres to what is sharp, and the aperture (0 = off). The lens is the
+// entity's Camera component; the renderer's Depth of Field setting must be on too.
+void CameraSetFocus (tb::Call* call, void*) {
+    void* h = tb::ArgObject(call, 0, kGameObject);
+    const double distance = tb::ArgFloat(call, 1);
+    const double aperture = tb::ArgFloat(call, 2);
+    if (tb::Failed(call)) return;
+    wi::scene::CameraComponent* c = h ? SceneRef().cameras.GetComponent(EntityOf(h)) : nullptr;
+    if (c != nullptr) {
+        c->focal_length = std::max(0.01f, (float)distance);
+        c->aperture_size = std::max(0.0f, (float)aperture);
+    }
+    tb::ReturnBool(call, c != nullptr);
+}
+
+void CameraGetFov (tb::Call* call, void*) {
+    void* h = tb::ArgObject(call, 0, kGameObject);
+    if (tb::Failed(call)) return;
+    const Entity e = h ? EntityOf(h) : INVALID_ENTITY;
+    const wi::scene::CameraComponent* c = SceneRef().cameras.GetComponent(e);
+    wi::scene::NativeComponent* main = MainCameraOn(e);
+    if (c != nullptr && (main == nullptr || main->GetBool("useLens", true))) tb::ReturnFloat(call, XMConvertToDegrees(c->fov));
+    else if (main != nullptr) tb::ReturnFloat(call, main->GetFloat("fov", 60.0f));
+    else tb::Fail(call, "Camera.GetFov: that GameObject has no Camera or stMainCamera");
+}
+
+void CameraNext (tb::Call* call, void*) {
+    tb::Return(call, ObjectValue(Kind::GameObject, st::CameraManager::Next(SceneRef())));
+}
+
+// ---------------------------------------------------------------------------
+// XR - the headset. Each head query takes an optional GameObject with an oxrHead
+// component, and then returns that component's values (unticked axes zeroed).
+// ---------------------------------------------------------------------------
+st::xr::XRHeadPose HeadArg (tb::Call* call) {
+    void* h = tb::ArgCount(call) > 0 ? tb::ArgObject(call, 0, kGameObject) : nullptr;
+    if (tb::Failed(call) || h == nullptr) return st::xr::ReadHead();
+    const Entity e = EntityOf(h);
+    wi::scene::NativeComponent* c = SceneRef().nativeComponents.Get(e, wi::scene::GetNativeTypeID<st::xr::XRHeadComponent>());
+    if (c != nullptr) return static_cast<st::xr::XRHeadComponent*>(c)->Pose();
+    // Attached this frame: not built yet. Not attached at all: a mistake worth saying.
+    const wi::scene::MetadataComponent* meta = SceneRef().metadatas.GetComponent(e);
+    for (int id = 0; meta != nullptr && id < 64; ++id) {
+        const std::string key = "NCI_" + std::to_string(id);
+        if (meta->string_values.has(key) && meta->string_values.get(key) == "oxrHead") return st::xr::XRHeadPose();
+    }
+    tb::Fail(call, "XR: that GameObject has no oxrHead component");
+    return st::xr::XRHeadPose();
+}
+
+void XRIsRunning (tb::Call* call, void*) { tb::ReturnBool(call, st::xr::XRSystem::Get().IsRunning()); }
+void XRHeadTracked (tb::Call* call, void*) { const auto p = HeadArg(call); if (!tb::Failed(call)) tb::ReturnBool(call, p.valid); }
+void XRHeadPosition (tb::Call* call, void*) { const auto p = HeadArg(call); if (!tb::Failed(call)) tb::ReturnVector3(call, V(p.position)); }
+void XRHeadRotation (tb::Call* call, void*) { const auto p = HeadArg(call); if (!tb::Failed(call)) tb::ReturnQuaternion(call, Q(p.rotation)); }
+void XRHeadAngles (tb::Call* call, void*) { const auto p = HeadArg(call); if (!tb::Failed(call)) tb::ReturnVector3(call, V(p.angles)); }
+void XRRecenter (tb::Call*, void*) { st::xr::XRSystem::Get().Recenter(); }
 
 // ---------------------------------------------------------------------------
 // Pool - st::TemplatePool by template path ("templates/bullet.sttd")
@@ -1414,6 +1517,7 @@ void UpdateEngineStatics (tb::VM* vm, float sceneDt, float realDt) {
         actions.Bind(&reg, map, 0);
     }
     if (actions.Valid()) actions.Evaluate(realDt);
+    st::script::UpdateInputControls(realDt);   // Input.GetControl / GetStick
 
     const wi::input::MouseState& m = wi::input::GetMouseState();
     tb::SetStatic(vm, "Input", "mousePosition", tb::Value::Vector3(tb::Vec3{ m.position.x, m.position.y, 0.0f }));
@@ -1427,6 +1531,8 @@ void SetFixedDeltaTime (tb::VM* vm, float fixedDt) {
 
 void RegisterEngineBindings (tb::VM* vm) {
     st::script::RegisterNetBindings(vm);   // Net.* (script/NetBindings.h)
+    // Input.GetControl / Bind*, XR.Controller* (script/InputBindings.h)
+    st::script::RegisterInputBindings(vm, &KeyFromName, &actions);
     tb::RegisterUnityMath(vm, kGameObject);
 
     // statics: declared once with their kinds; UpdateEngineStatics refreshes them
@@ -1450,6 +1556,18 @@ void RegisterEngineBindings (tb::VM* vm) {
     tb::RegisterFunction(vm, "Pool.Prewarm", &PoolPrewarm, nullptr, "(str, int) -> int");
     tb::RegisterFunction(vm, "Pool.Spawn", &PoolSpawn, nullptr, "(str, Vector3=, Quaternion=) -> GameObject?");
     tb::RegisterFunction(vm, "Pool.Release", &PoolRelease, nullptr, "(GameObject?) -> bool");
+    tb::RegisterFunction(vm, "XR.IsRunning", &XRIsRunning, nullptr, "() -> bool");
+    tb::RegisterFunction(vm, "XR.HeadTracked", &XRHeadTracked, nullptr, "(GameObject?=) -> bool");
+    tb::RegisterFunction(vm, "XR.HeadPosition", &XRHeadPosition, nullptr, "(GameObject?=) -> Vector3");
+    tb::RegisterFunction(vm, "XR.HeadRotation", &XRHeadRotation, nullptr, "(GameObject?=) -> Quaternion");
+    tb::RegisterFunction(vm, "XR.HeadAngles", &XRHeadAngles, nullptr, "(GameObject?=) -> Vector3");
+    tb::RegisterFunction(vm, "XR.Recenter", &XRRecenter, nullptr, "()");
+    tb::RegisterFunction(vm, "Camera.SetMain", &CameraSetMain, nullptr, "(GameObject?) -> bool");
+    tb::RegisterFunction(vm, "Camera.Main", &CameraMain, nullptr, "() -> GameObject?");
+    tb::RegisterFunction(vm, "Camera.Next", &CameraNext, nullptr, "() -> GameObject?");
+    tb::RegisterFunction(vm, "Camera.SetFov", &CameraSetFov, nullptr, "(GameObject?, float) -> bool");
+    tb::RegisterFunction(vm, "Camera.SetFocus", &CameraSetFocus, nullptr, "(GameObject?, float, float) -> bool");
+    tb::RegisterFunction(vm, "Camera.GetFov", &CameraGetFov, nullptr, "(GameObject?) -> float");
     tb::RegisterFunction(vm, "Pool.Active", &PoolActive, nullptr, "(str) -> int");
     tb::RegisterFunction(vm, "Pool.Parked", &PoolParked, nullptr, "(str) -> int");
 

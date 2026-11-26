@@ -100,6 +100,11 @@ namespace wi
 		void RenderCameraComponents(wi::jobsystem::context& ctx) const;
 
 	public:
+		// SIMTARY: the other eye of a stereo pair, rendered earlier this frame. When set (and it
+		//	has cloud resources), this path does not ray march volumetric clouds: it takes the
+		//	source's finished clouds by direction, so both eyes see the same cloud.
+		const RenderPath3D* cloudStereoSource = nullptr;
+
 		wi::graphics::Texture rtMain;
 		wi::graphics::Texture rtMain_render; // can be MSAA
 		wi::graphics::Texture rtPrimitiveID;

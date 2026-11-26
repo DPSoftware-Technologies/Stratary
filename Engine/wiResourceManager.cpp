@@ -526,6 +526,15 @@ namespace wi
 							}
 						}
 
+						// SIMTARY: a BC texture on a GPU that cannot sample BC is decoded on the CPU
+						//	and may lose its top mips to the mobile size cap (stTextureFallback),
+						//	so the texture no longer matches the file's mip chain that streaming
+						//	indexes by - it built wrong views (garbage / black). Load it whole.
+						if (IsFormatBlockCompressed(desc.format) && !device->CheckCapability(GraphicsDeviceCapability::TEXTURE_COMPRESSION_BC))
+						{
+							flags &= ~Flags::STREAMING;
+						}
+
 						int mip_offset = 0;
 						if (has_flag(flags, Flags::STREAMING))
 						{
@@ -849,7 +858,10 @@ namespace wi
 
 							wi::renderer::AddDeferredMIPGen(resource->texture, true);
 
-							if (has_flag(flags, Flags::IMPORT_BLOCK_COMPRESSED))
+							// SIMTARY: no BC sampling (phones) - the GPU block compression below writes BC
+							//	blocks into a texture the device turned into uninitialised RGBA8, which drew
+							//	as white/green/magenta garbage. Keep the uncompressed, mipmapped texture.
+							if (has_flag(flags, Flags::IMPORT_BLOCK_COMPRESSED) && device->CheckCapability(GraphicsDeviceCapability::TEXTURE_COMPRESSION_BC))
 							{
 								// Schedule additional task to compress into BC format and replace resource texture:
 								Texture uncompressed_src = std::move(resource->texture);

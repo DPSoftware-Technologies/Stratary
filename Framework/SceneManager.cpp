@@ -6,6 +6,7 @@
 #include "scene/SceneSnapshot.h"
 #include "io/asset/AssetSystem.h"
 #include "io/asset/AssetPack.h"
+#include "io/ApkFiles.h"
 #include "wiHelper.h"
 #include "wiBacklog.h"
 
@@ -109,6 +110,8 @@ int SceneManager::DiscoverScenes(const std::string& folder) {
         // The trailing slash matters: the helper concatenates directory + filename raw.
         wi::helper::GetFileNamesInDirectory(dir + "/", [&](std::string path) { consider(path); });
     }
+    // Android: the same folder as carried inside the APK (Framework/io/ApkFiles.h).
+    st::apk::ListFiles(dir, [&](const std::string& path) { consider(path); });
 
     // Then whatever the mounted packages hold under the same folder, so a shipped build
     // with no loose files still finds its maps.

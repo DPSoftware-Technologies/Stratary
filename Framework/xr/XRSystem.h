@@ -24,8 +24,15 @@
 // While a session runs the desktop v-sync is turned off by st::App (two blocking waits per
 // frame halve the rate).
 //
+// Hand controllers go through OpenXR ACTIONS only (no device SDKs): whatever the runtime
+// binds - Index, Touch, Vive, a PS Move through PSMoveServiceEx's SteamVR driver - shows up
+// as XRController per hand. Suggested bindings exist for khr/simple, htc/vive, valve/index
+// and oculus/touch; SteamVR's binding UI can remap any device onto them.
+//
 // Main thread only. Initialize() once the graphics device exists, Shutdown() before the
 // device is destroyed. Dev build: bridge command `xr.status`.
+
+#include <DirectXMath.h>
 
 #include <cstdint>
 #include <functional>
@@ -33,8 +40,34 @@
 
 namespace wi { class RenderPath3D; }
 namespace wi::graphics { struct Texture; }
+namespace wi::scene { struct CameraComponent; }
 
 namespace st::xr {
+
+// The head in seat space (engine axes): relative to the recentred "sitting straight" pose.
+struct XRHead {
+    bool valid = false;
+    DirectX::XMFLOAT3 position = DirectX::XMFLOAT3(0, 0, 0);
+    DirectX::XMFLOAT4 orientation = DirectX::XMFLOAT4(0, 0, 0, 1);
+};
+
+// One hand controller, read through OpenXR actions. Hand 0 = left, 1 = right.
+struct XRController {
+    bool active = false;            // the runtime has a device bound for this hand
+    bool poseValid = false;
+    DirectX::XMFLOAT3 position = DirectX::XMFLOAT3(0, 0, 0);       // aim pose, seat space (engine axes, m)
+    DirectX::XMFLOAT4 orientation = DirectX::XMFLOAT4(0, 0, 0, 1); // aim pose, seat space
+    bool gripValid = false;
+    DirectX::XMFLOAT3 gripPosition = DirectX::XMFLOAT3(0, 0, 0);   // grip pose (where the palm holds it)
+    DirectX::XMFLOAT4 gripOrientation = DirectX::XMFLOAT4(0, 0, 0, 1);
+    float trigger = 0.0f, squeeze = 0.0f;
+    DirectX::XMFLOAT2 stick = DirectX::XMFLOAT2(0, 0);  // thumbstick / trackpad, up +
+    bool stickClick = false, primary = false, secondary = false, menu = false;
+    // The aim pose against where it was at the last recentre, degrees: tip down / forward +,
+    //	roll to the right +, twist (yaw) to the right +. A hand-held flight stick.
+    float tiltForward = 0.0f, tiltRight = 0.0f, twist = 0.0f;
+    std::string profile;            // the interaction profile the runtime picked
+};
 
 struct XRStatus {
     bool compiled = false;        // built against the OpenXR loader
@@ -64,7 +97,11 @@ public:
     void Update ();
     // configure: called on each eye's render path every frame before it renders, so the
     // eyes get the game's graphics settings (st::App mirrors its own path into it).
-    void RenderEyes (float dt, const std::function<void(wi::RenderPath3D&)>& configure);
+    // `overlay` (optional) draws onto each eye's finished image with that eye's camera
+    //	(HUDs: AppSystem::RenderOverlay), before the image is copied to the runtime.
+    using EyeOverlay = std::function<void(const wi::scene::CameraComponent& camera, const wi::graphics::Texture& image)>;
+    void RenderEyes (float dt, const std::function<void(wi::RenderPath3D&)>& configure,
+                     const EyeOverlay& overlay = {});
     void EndFrame ();
     void Shutdown ();
 
@@ -72,10 +109,46 @@ public:
     // Done automatically on the first tracked frame of a session; F9 / bridge xr.recenter.
     void Recenter ();
 
+    // The head pose this frame (seat space), for oxrRotator and game code.
+    const XRHead& Head () const;
+    // Seat space -> world, the way the eyes are placed this frame: the game camera's position
+    //	and, per the anchor mode, its heading or whole orientation. Row-vector matrix.
+    DirectX::XMMATRIX SeatToWorld (const wi::scene::CameraComponent& gameCamera) const;
+
+    // Hand controllers (OpenXR actions). Valid while a session runs; inactive otherwise.
+    const XRController& Controller (int hand) const;
+    // The controllers' current poses become "neutral" for the tilt values (Recenter() too).
+    void RecenterControllers ();
+    // Haptic pulse, amplitude 0..1.
+    void Vibrate (int hand, float amplitude, float seconds);
+
     // The desktop window stopped rendering its own view (st::App, while a session runs):
     // the LEFT eye then does the scene's per-frame GPU work (particle simulation, probe and
     // decal refresh) that the game path otherwise does, and the right eye only draws.
     void SetEyesOwnScene (bool value) { eyesOwnScene_ = value; }
+
+    // How the head is mounted on the game camera (the anchor):
+    //   Heading - the camera's heading only; the head supplies pitch and roll, so the horizon
+    //             stays level (walking, driving)
+    //   Full    - the camera's whole orientation: the head rides with the vehicle, a rolling
+    //             aircraft rolls the view (cockpits). The game camera should then carry no
+    //             look offset of its own.
+    enum class Anchor { Heading, Full };
+    void SetAnchor (Anchor anchor) { anchor_ = anchor; }
+    Anchor GetAnchor () const { return anchor_; }
+    // The main camera has `xrHeadRotation` off (st::CameraManager): the eyes keep the game
+    //	camera's whole orientation whatever the head does, and the anchor above is ignored.
+    bool HeadLocked () const { return headLocked_; }
+    // The main camera has `xrHeadPosition` off: the eyes stay around the game camera's
+    //	position (their spacing kept) wherever the head moves.
+    bool HeadPositionIgnored () const { return positionIgnored_; }
+    // Magnification of the last rendered frame: 1 unless the main camera has `xrUseFov`
+    //	and a field of view narrower (> 1) or wider (< 1) than the headset's.
+    float Zoom () const;
+    // Where the headset looked in the last rendered frame, as one camera between the eyes
+    //	with its far plane at `farDistance` (the editor viewport draws its frustum). False
+    //	without a running session.
+    bool HeadCamera (wi::scene::CameraComponent& out, float farDistance) const;
     // What the desktop shows instead: the left eye's output, or nullptr before one exists.
     const wi::graphics::Texture* MirrorTexture () const;
 
@@ -92,6 +165,9 @@ private:
     XRStatus status_;
     std::string capturePrefix_;
     bool eyesOwnScene_ = false;
+    bool headLocked_ = false;
+    bool positionIgnored_ = false;
+    Anchor anchor_ = Anchor::Heading;
 };
 
 } // namespace st::xr

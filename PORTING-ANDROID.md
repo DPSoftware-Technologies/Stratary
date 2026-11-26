@@ -203,6 +203,91 @@ so "outdated" detection is broken; `rebuild` is the reliable way after a header 
 Memory on the tablet in Scene1: ~1.4 GB process, ~830 MB of it graphics - render scale, ASTC
 content and a smaller shadow atlas are the mobile budget items.
 
+## Step 4 - data inside the APK, crash reports without adb (2026-11-18)
+
+A phone without Developer options cannot take `adb push`, so the APK now carries everything:
+
+- `app/build.gradle` `stageGameData`: `<nativeOut>/assets` -> APK `assets/assets/`, engine
+  `shaders/spirv_mobile` (compiled on the host by `compileMobileShaders`, i.e.
+  `offlineshadercompiler spirv_mobile`) plus the framework `.cso` from `shaders/spirv` ->
+  APK `assets/shaders/spirv_mobile/`. Only `.cso`: with no `.wishadermeta` a shader counts as
+  up to date. Packs/maps/shaders are `noCompress`, so `AAsset_getBuffer` maps them in place.
+- `Framework/io/ApkFiles.*`: AAssetManager access, engine path -> asset name (working
+  directory stripped). `AssetPack::MapFile` maps a pack out of the APK when it is not on
+  disk; `AssetSystem`'s override serves loose files (shaders, `.stsd`) from the APK; scene
+  discovery lists the APK folder too. A file on disk always wins, so the tablet's adb-push
+  loop still works.
+- Crash reports: `stRun.cpp` tees every log line into `<files>/last_run.log` and writes
+  `FATAL SIGNAL` + a `libmain.so + offset` backtrace there (chained before sentry's inproc
+  handler). `CrashReport.java` reads `ApplicationExitInfo` on the next launch and offers
+  Share / Copy. Symbolise offsets with `llvm-addr2line -e build/android_arm64/Release/libmain.so`.
+- Launcher start = `--scene=vehicletest mobile_minimal` (`MilistryActivity.DEFAULT_ARGS`);
+  `--es args "..."` still overrides.
+
+Build (from Git Bash; the MSYS2 cmake cannot drive the NDK - use a Kitware cmake, e.g. the
+one in `~/.pico-sdk/cmake/`, with its ninja):
+
+```
+cmake --preset win_x86-64
+cmake --build build/win_x86-64 --config Release --target stpack stshaderc offlineshadercompiler
+cmake --preset android_arm64 -DCMAKE_MAKE_PROGRAM=<ninja.exe>
+cmake --build --preset android_arm64
+cd android && ./gradlew.bat assembleDebug      # ~307 MB APK
+```
+
+Disk: host tools 1.8 GB, android_arm64 2.0 GB (`-gline-tables-only`: libmain.so 98 MB instead
+of 265 MB), Gradle 1.6 GB. Fixed on the way: preset NDK path and Gradle SDL path (stale since
+the Projects/ move), Milistry `project()` needs C, RmlUi `ITLIB_FLAT_MAP_NO_THROW`, JSBSim
+socket headers on bionic, no Linux GNS on Android.
+
+### Step 4b - first run on the Exynos 1480 (Xclipse 530), same day
+
+Ran, but: editor panels + a second scene render (DevUI Visible), tiny ImGui, drawn under the
+camera hole, ~4.9 GB VRAM, black terrain. Changes:
+
+- Milistry `main.cpp`: `devUI = Hidden` on Android; `stRun.cpp`: a third finger landing
+  toggles the DevUI. `ImguiHelper.cpp`: ImGui scaled by dpi/160 x 0.8 on Android.
+- `MilistryActivity.keepOutOfCutout()`: SDL forces `SHORT_EDGES`; a layout listener puts
+  `NEVER` back (letterboxes the cutout). TODO: edge to edge + HUD in the safe insets.
+- `stTextureFallback.cpp`: CPU-decoded BC textures drop top mips down to 1024 on Android.
+- **Terrain virtual texture**: BC blocks written by compute and copied into a BC texture
+  cannot work without BC sampling, and sparse residency is missing on most phones.
+  `wiTerrain.cpp` on Android: `NOSPARSE` + `SIMTARY_TERRAIN_VT_UNCOMPRESSED` - a 4096^2
+  linear RGBA8 atlas that is itself the UAV (no raw-block texture, no copies);
+  `terrainVirtualTextureUpdateCS.hlsl` under `SIMTARY_MOBILE` writes 16 texels per thread.
+- `GraphicsAPI.cpp` logs `Graphics caps: BC, sparse texture2D, sparse null mapping`.
+- Log without a crash: 3-finger tap > Stratary > Crash, reopen, Share.
+
+### Step 4c - smaller APK (329 MB -> 172 MB)
+
+- `stpack pack --max-image-size N` halves png/jpg/tga/bmp above N px (16-bit images
+  untouched) and re-encodes them under the same name. `SimtaryApp.cmake` passes
+  `SIMTARY_PACK_MAX_IMAGE_SIZE` (Android default 1024; desktop 0). Milistry: 80 images,
+  145 MB -> 39 MB, which is also ~4-16x less GPU memory per texture on the phone. After
+  changing it, build the `<App>_Repack` target - the pack stamp does not see the option.
+- No texture streaming for CPU-decoded BC (`wiResourceManager.cpp`): decoded textures may
+  have lost top mips, and streaming indexed the file's chain - garbage/black textures.
+- Validation layer only with `./gradlew assembleDebug -PvkValidation`.
+- AGP's incremental packaging left dead space in the APK (306 MB for 172 MB of entries):
+  `packageDebug/Release` now delete their output first.
+- Still in: all six maps (cinema 9 MB, soldiertest 9 MB, s1map 1.5 MB could be dropped).
+
+### Step 4d - textures, touch controls, report (same day)
+
+- `wiResourceManager.cpp`: png/jpg imported with `IMPORT_BLOCK_COMPRESSED` were re-compressed
+  to BC on the GPU into a texture the device had turned into uninitialised RGBA8
+  (white/green/magenta terrain layers, black models in flighttest). Skipped without BC.
+- Touch controls: `Framework/input/TouchControls.*` - floating left/right sticks + LB RB LT RT,
+  X Y B A, Back/Start, drawn on ImGui's foreground list, published as player 0's gamepad
+  through `wi::input::SetVirtualController` (engine, merged in `wi::input::Update`). Android
+  default on; hidden while the DevUI is open; SDL's touch-as-mouse copies are dropped then.
+- `SDL_HINT_ORIENTATIONS = LandscapeLeft LandscapeRight` (a resizable window let SDL ask for
+  any orientation). Launcher default scene: flighttest.
+- Crash report: saved to Downloads/Milistry via MediaStore and shared as a file (a 1500-line
+  EXTRA_TEXT killed the process); first 300 + last 1500 log lines. `pso begin/end` and
+  `shader begin/end` only with the `pso_log` argument; wiSDLInput's "finger!"/"gesture!"
+  lines removed.
+
 ## Suggested order
 
 Each step should end with something that builds or runs, so a regression has an obvious
@@ -210,7 +295,8 @@ cause.
 
 1. ~~`cmake --preset android_arm64` and fix compile errors until the engine links.~~ Done.
 2. ~~Gradle project and SDL activity glue — get a black window on a device.~~ Done (engine draws its init screen).
-3. `AAssetManager` asset source and writable paths — get the engine past initialisation.
+3. ~~`AAssetManager` asset source and writable paths.~~ Done 2026-11-18: the APK carries the game
+   data (see "Step 4" below); writable files stay in the external files folder.
 4. Vulkan surface loss and recreate — survive an app switch.
 5. ASTC texture set — see the scene.
 6. Mobile render path — see it at a playable frame rate.
