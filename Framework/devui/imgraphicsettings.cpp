@@ -30,7 +30,7 @@ bool GraphicsSettings::EngineGfx::operator==(const EngineGfx& o) const {
         && tonemap == o.tonemap && tonemapWhitePoint == o.tonemapWhitePoint && colorGrading == o.colorGrading
         && exposure == o.exposure && hdrCalibration == o.hdrCalibration
         && brightness == o.brightness && contrast == o.contrast && saturation == o.saturation
-        && msaa == o.msaa
+        && msaa == o.msaa && taa == o.taa
         && fsr == o.fsr && fsrSharpness == o.fsrSharpness
         && fsr2 == o.fsr2 && fsr2Preset == o.fsr2Preset && fsr2Sharpness == o.fsr2Sharpness
         && resolutionScale == o.resolutionScale
@@ -100,6 +100,7 @@ void GraphicsSettings::readFromEngine(wi::RenderPath3D& path, wi::Application& a
     g.saturation         = path.getSaturation();
 
     g.msaa               = (int)path.getMSAASampleCount();
+    g.taa                = wi::renderer::GetTemporalAAEnabled();
     g.fsr                = path.getFSREnabled();
     g.fsrSharpness       = path.getFSRSharpness();
     g.fsr2               = path.getFSR2Enabled();
@@ -199,6 +200,7 @@ void GraphicsSettings::applyToEngine(wi::RenderPath3D& path, wi::Application& ap
 
     // Global renderer / display state.
     wi::renderer::SetShadowProps2D(g.shadowRes);
+    wi::renderer::SetTemporalAAEnabled(g.taa);
 
     // Frame pacing (Application).
     app.setFrameSkip(g.frameskip);
@@ -361,6 +363,7 @@ void GraphicsSettings::SaveTo(st::nbt::Tag& out) const {
     out.putFloat ("saturation", g.saturation);
 
     out.putInt   ("msaa", g.msaa);
+    out.putBool  ("taa", g.taa);
     out.putBool  ("fsr", g.fsr);
     out.putFloat ("fsrSharpness", g.fsrSharpness);
     out.putBool  ("fsr2", g.fsr2);
@@ -439,6 +442,7 @@ void GraphicsSettings::LoadFrom(const st::nbt::Tag& in) {
     g.saturation         = in.getFloat ("saturation", g.saturation);
 
     g.msaa               = in.getInt   ("msaa", g.msaa);
+    g.taa                = in.getBool  ("taa", g.taa);
     g.fsr                = in.getBool  ("fsr", g.fsr);
     g.fsrSharpness       = in.getFloat ("fsrSharpness", g.fsrSharpness);
     g.fsr2               = in.getBool  ("fsr2", g.fsr2);
@@ -520,6 +524,7 @@ void GraphicsSettings::drawEngineTab() {
         ImGui::Checkbox("Depth of Field", &g.dof);
         if (g.dof) ImGui::SliderFloat("DoF Strength", &g.dofStrength, 0.0f, 100.0f);
 
+        ImGui::Checkbox("Temporal AA", &g.taa);
         ImGui::Checkbox("Sharpen Filter", &g.sharpen);
         if (g.sharpen) ImGui::SliderFloat("Sharpen Amount", &g.sharpenAmount, 0.0f, 2.0f);
         ImGui::Checkbox("CRT Filter", &g.crtFilter);

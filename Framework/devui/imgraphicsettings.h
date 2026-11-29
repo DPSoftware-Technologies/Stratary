@@ -123,6 +123,10 @@ private:
         // v-sync / frame cap deliberately absent: they are video options and belong
         // to st::DisplaySettings (the Display tab), which is the single owner.
         int   msaa               = 1;     // 1 / 2 / 4 / 8
+        // Temporal AA. A renderer global, not a path setting. On by default: the engine's
+        //	shadow filtering, contact shadows and cloud shadows use per-pixel noise that
+        //	only TAA resolves - without it lit surfaces come out speckled.
+        bool  taa                = true;
         bool  fsr                = false; // FSR 1.0 spatial
         float fsrSharpness       = 1.0f;
         bool  fsr2               = false; // FSR 2.0 temporal
