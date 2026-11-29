@@ -16,6 +16,8 @@ struct HeldLens {
     float fov = 0.0f, zNear = 0.0f, zFar = 0.0f, focus = 0.0f, aperture = 0.0f;
 } heldLens;
 
+Entity cameraOverride = INVALID_ENTITY;
+
 struct Candidate {
     Entity entity = INVALID_ENTITY;
     GameCameraComponent* camera = nullptr;
@@ -94,7 +96,60 @@ bool CameraManager::IsGameCameraName (const std::string& componentName) {
     return componentName == "stMainCamera" || componentName == "stChaseCamera";
 }
 
+void CameraManager::SetOverride (Entity entity) {
+    if (entity == cameraOverride) return;
+    if (entity == INVALID_ENTITY) RestoreLens();
+    cameraOverride = entity;
+}
+
+Entity CameraManager::Override () {
+    return cameraOverride;
+}
+
+bool CameraManager::DriveFromEntity (Scene& scene, Entity entity) {
+    const TransformComponent* t = scene.transforms.GetComponent(entity);
+    if (t == nullptr) return false;
+
+    const XMMATRIX W = XMLoadFloat4x4(&t->world);
+    XMVECTOR fwd = XMVector3TransformNormal(XMVectorSet(0, 0, 1, 0), W);
+    XMVECTOR up = XMVector3TransformNormal(XMVectorSet(0, 1, 0, 0), W);
+    if (XMVectorGetX(XMVector3LengthSq(fwd)) < 1e-12f) return false;
+    fwd = XMVector3Normalize(fwd);
+    up = XMVectorSubtract(up, XMVectorScale(fwd, XMVectorGetX(XMVector3Dot(up, fwd))));
+    if (XMVectorGetX(XMVector3LengthSq(up)) < 1e-12f) {
+        up = XMVector3Cross(fwd, XMVectorSet(1, 0, 0, 0));
+        if (XMVectorGetX(XMVector3LengthSq(up)) < 1e-12f) up = XMVector3Cross(fwd, XMVectorSet(0, 0, 1, 0));
+    }
+    up = XMVector3Normalize(up);
+    const XMVECTOR right = XMVector3Cross(up, fwd);   // left-handed: up x forward = right
+
+    XMMATRIX basis = XMMatrixIdentity();
+    basis.r[0] = right;
+    basis.r[1] = up;
+    basis.r[2] = fwd;
+    TransformComponent cam;
+    XMStoreFloat4(&cam.rotation_local, XMQuaternionNormalize(XMQuaternionRotationMatrix(basis)));
+    const XMFLOAT3 p = t->GetPosition();
+    cam.SetWorldPosition(p.x, p.y, p.z);
+    cam.SetDirty();
+    cam.UpdateTransform();
+
+    HoldLens();
+    CameraComponent& camera = wi::scene::GetCamera();
+    if (const CameraComponent* lens = scene.cameras.GetComponent(entity)) {
+        camera.fov = lens->fov;
+        camera.zNearP = lens->zNearP;
+        camera.zFarP = lens->zFarP;
+        camera.focal_length = lens->focal_length;
+        camera.aperture_size = lens->aperture_size;
+    }
+    camera.TransformCamera(cam);
+    camera.UpdateCamera();
+    return true;
+}
+
 GameCameraComponent* CameraManager::Main (Scene& scene) {
+    if (cameraOverride != INVALID_ENTITY) return nullptr;
     GameCameraComponent* best = nullptr;
     int bestPriority = 0;
     // Sorted by entity, so "strictly greater" keeps the lower id on a tie.

@@ -111,6 +111,12 @@ public:
 	void     SetMouseCaptured(bool captured);
 	bool     IsMouseCaptured() const { return mouseCaptured_; }
 	XMFLOAT2 MouseDelta() const { return mouseDelta_; } // pixels since last frame (0 when not captured)
+	// Pointer-locked motion from a stream viewer (Framework/stream): added to the next frame's
+	//	delta as if SDL's relative mouse had reported it. Main thread.
+	void AddRemoteMouseDelta(float dx, float dy) { remoteDelta_.x += dx; remoteDelta_.y += dy; }
+	// Streamed in a hidden window: never switch SDL to relative mode (it would grab the real mouse of
+	//	whoever is using this machine) and never read the local mouse delta.
+	void SetRemoteOnly(bool on) { remoteOnly_ = on; }
 
 	// Developer-tooling override, for a UI that drives a camera with the mouse (the
 	//	editor's free camera - Framework/devui/imeditor.h). While it is on:
@@ -181,6 +187,8 @@ private:
 	st::input::Registry actions_registry_;                 // the action-map model
 
 	XMFLOAT2 mouseDelta_   = XMFLOAT2(0, 0);
+	XMFLOAT2 remoteDelta_  = XMFLOAT2(0, 0);
+	bool remoteOnly_ = false;
 	bool     mouseCaptured_ = false;
 	bool     relativeActive_ = false; // mirrors SDL_SetRelativeMouseMode
 	bool     keyboardSuspended_ = false; // ImGui owns keyboard / window unfocused

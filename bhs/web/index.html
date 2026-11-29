@@ -6,7 +6,7 @@
 <style>
   body { margin: 0; background: #111; color: #ddd; font: 13px monospace; }
   #bar { padding: 6px 10px; background: #222; display: flex; gap: 12px; align-items: center; }
-  video { display: block; width: 960px; max-width: 100vw; background: #000; cursor: crosshair; }
+  video { display: block; width: 960px; max-width: 100vw; background: #000; cursor: crosshair; touch-action: none; }
   #log { white-space: pre-wrap; padding: 6px 10px; height: 160px; overflow: auto; }
   input { background: #111; color: #ddd; border: 1px solid #444; padding: 2px 4px; }
 </style>
@@ -16,6 +16,10 @@
   BHS test viewer
   <input id="url" size="24" value="ws://127.0.0.1:9000">
   <button id="go">connect</button>
+  <button id="bye">disconnect</button>
+  <button id="mute">mute</button>
+  <label title="click the video to lock the mouse for looking around; Esc unlocks"><input type="checkbox" id="lock"> lock mouse</label>
+  <span id="pad"></span>
   <span id="state">idle</span>
   <span id="stats"></span>
 </div>
@@ -24,12 +28,18 @@
 <script>
 // Protocol: Simtary/bhs/PROTOCOL.md (draft v1). Key codes sent are USB HID usage ids (= SDL scancodes),
 // the table in keycodes.md: W3C KeyboardEvent.code -> HID.
-const HID = { Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82,
-  ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, ControlRight: 228, ShiftRight: 229, AltRight: 230 };
+const HID = { Enter: 40, Escape: 41, Backspace: 42, Tab: 43, Space: 44, Minus: 45, Equal: 46, BracketLeft: 47,
+  BracketRight: 48, Backslash: 49, Semicolon: 51, Quote: 52, Backquote: 53, Comma: 54, Period: 55, Slash: 56,
+  CapsLock: 57, PrintScreen: 70, ScrollLock: 71, Pause: 72, Insert: 73, Home: 74, PageUp: 75, Delete: 76, End: 77,
+  PageDown: 78, ArrowRight: 79, ArrowLeft: 80, ArrowDown: 81, ArrowUp: 82, NumLock: 83, NumpadDivide: 84,
+  NumpadMultiply: 85, NumpadSubtract: 86, NumpadAdd: 87, NumpadEnter: 88, Numpad0: 98, NumpadDecimal: 99,
+  IntlBackslash: 100, ContextMenu: 101, NumpadEqual: 103,
+  ControlLeft: 224, ShiftLeft: 225, AltLeft: 226, MetaLeft: 227, ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231 };
 for (let i = 0; i < 26; i++) HID['Key' + String.fromCharCode(65 + i)] = 4 + i;
-for (let i = 1; i <= 9; i++) HID['Digit' + i] = 29 + i;
+for (let i = 1; i <= 9; i++) { HID['Digit' + i] = 29 + i; HID['Numpad' + i] = 88 + i; }
 HID.Digit0 = 39;
 for (let i = 1; i <= 12; i++) HID['F' + i] = 57 + i;
+for (let i = 13; i <= 24; i++) HID['F' + i] = 91 + i;
 const $ = id => document.getElementById(id);
 let ws, pc, input, control, seq = 0, pending = [], timer = null;
 
@@ -37,25 +47,86 @@ function log(m) { const l = $('log'); l.textContent += m + '\n'; l.scrollTop = l
 function send(o) { ws.send(JSON.stringify(o)); }
 function state(s) { $('state').textContent = s; }
 
+// The connect click is the user gesture that lets the page play sound: unmute there.
+$('mute').onclick = () => { const v = $('v'); v.muted = !v.muted; $('mute').textContent = v.muted ? 'unmute' : 'mute'; };
+
+// Reconnect (PROTOCOL.md 1): the node keeps a dropped viewer's seat for grace_s seconds. The resume
+// token from welcome is kept in sessionStorage, so a refreshed tab or a dropped network gets the
+// same seat back. One-time: every welcome brings a new one.
+const resumeKey = () => 'bhs.resume.' + $('url').value;
+let wanted = false, retry = null, retryDelay = 1000, lostAt = 0, graceMs = 30000;
+
+function hangUp() {
+  if (pc) { pc.close(); pc = null; }
+  input = control = null;
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+}
+
+function scheduleReconnect(why) {
+  if (!wanted || retry) return;
+  if (!lostAt) lostAt = Date.now();
+  if (Date.now() - lostAt > graceMs) { state('lost'); log('gave up: the seat is gone (' + why + ')'); wanted = false; return; }
+  state('reconnecting in ' + (retryDelay / 1000) + ' s');
+  log('connection lost (' + why + '), reconnecting');
+  retry = setTimeout(() => { retry = null; connect(); }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 8000);
+}
+
 $('go').onclick = () => {
-  if (ws) ws.close();
+  $('v').muted = false;
+  $('mute').textContent = 'mute';
+  wanted = true; lostAt = 0; retryDelay = 1000;
+  if (retry) { clearTimeout(retry); retry = null; }
+  connect();
+};
+$('bye').onclick = () => {
+  wanted = false;
+  if (retry) { clearTimeout(retry); retry = null; }
+  if (ws && ws.readyState === WebSocket.OPEN) send({ t: 'bye' });
+  sessionStorage.removeItem(resumeKey());
+  setTimeout(hangUp, 100);
+  state('disconnected');
+};
+
+function connect() {
+  hangUp();
   ws = new WebSocket($('url').value, 'bhs.v1');
   ws.onopen = () => {
     state('signalling');
-    send({ t: 'hello', protocol: 1, token: 'dev', app: 'test', scenario: 'pattern', params: {},
-           caps: { video: ['h264'], audio: ['opus'], voice: false } });
+    const hello = { t: 'hello', protocol: 1, token: 'dev', app: 'test', scenario: 'pattern', params: {},
+                    caps: { video: ['h264'], audio: ['opus'], voice: false } };
+    const resume = sessionStorage.getItem(resumeKey());
+    if (resume) hello.resume = resume;
+    send(hello);
   };
-  ws.onclose = () => { state('closed'); log('signalling closed'); };
+  ws.onclose = () => { state('closed'); scheduleReconnect('signalling closed'); };
   ws.onmessage = async ev => {
     const m = JSON.parse(ev.data);
     if (m.t === 'welcome') {
-      log('welcome: session ' + m.session + ', viewer ' + m.viewer + ', state ' + m.state);
+      log('welcome: session ' + m.session + ', viewer ' + m.viewer + (m.resumed ? ' (resumed - same seat)' : '') + ', state ' + m.state);
+      if (m.resume_token) sessionStorage.setItem(resumeKey(), m.resume_token);
+      if (m.grace_s) graceMs = m.grace_s * 1000;
+      lostAt = 0; retryDelay = 1000;
     } else if (m.t === 'offer') {
       pc = new RTCPeerConnection({ iceServers: (m.ice_servers || []) });
       window.pc = pc;
-      pc.ontrack = e => { $('v').srcObject = e.streams[0] || new MediaStream([e.track]); log('track: ' + e.track.kind); };
+      // Video and audio arrive as two tracks; keep them in ONE stream on the element.
+      const media = new MediaStream();
+      $('v').srcObject = media;
+      pc.ontrack = e => {
+        // Play as soon as possible: the browser's default jitter buffer is tuned for calls, not games.
+        if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+        else if ('playoutDelayHint' in e.receiver) e.receiver.playoutDelayHint = 0;
+        media.addTrack(e.track); $('v').play().catch(() => {}); log('track: ' + e.track.kind);
+      };
       pc.onicecandidate = e => { if (e.candidate) send({ t: 'candidate', candidate: e.candidate.candidate, mid: e.candidate.sdpMid }); };
-      pc.onconnectionstatechange = () => { state(pc.connectionState); log('pc ' + pc.connectionState); };
+      const thisPc = pc;
+      pc.onconnectionstatechange = () => {
+        if (thisPc !== pc) return;
+        state(pc.connectionState); log('pc ' + pc.connectionState);
+        // Wi-Fi dropped, laptop slept: the peer connection fails while signalling may look fine.
+        if (pc.connectionState === 'failed') scheduleReconnect('media connection failed');
+      };
       pc.ondatachannel = e => {
         const ch = e.channel;
         log('data channel: ' + ch.label);
@@ -81,7 +152,7 @@ $('go').onclick = () => {
       log('? ' + ev.data);
     }
   };
-};
+}
 
 // input events: u16 seq, then events back to back (kind u8 + payload), sent at most ~120 Hz
 function queue(kind, ...bytes) { pending.push([kind, bytes]); if (!timer) timer = setTimeout(flush, 8); }
@@ -96,27 +167,118 @@ function flush() {
   for (const [kind, parts] of pending) {
     dv.setUint8(o++, kind);
     for (const p of parts) {
-      if (p.size === 1) dv.setUint8(o, p.v); else if (p.size === 2 && p.signed) dv.setInt16(o, p.v, true); else dv.setUint16(o, p.v, true);
+      if (p.size === 1) dv.setUint8(o, p.v);
+      else if (p.size === 4) dv.setUint32(o, p.v, true);
+      else if (p.signed) dv.setInt16(o, p.v, true);
+      else dv.setUint16(o, p.v, true);
       o += p.size;
     }
   }
   pending = [];
   input.send(buf);
 }
-const u8 = v => ({ size: 1, v }), u16 = v => ({ size: 2, v }), i16 = v => ({ size: 2, v, signed: true });
+const u8 = v => ({ size: 1, v }), u16 = v => ({ size: 2, v }), u32 = v => ({ size: 4, v: v >>> 0 });
+const i16 = v => ({ size: 2, v: Math.max(-32767, Math.min(32767, Math.round(v))), signed: true });
 const video = $('v');
-function norm(e) {
+const live = () => input && input.readyState === 'open';
+
+// Pointer position in the PICTURE, not the element: a video keeps its aspect, so the element can
+// have black bars the game never drew.
+function norm(x, y) {
   const r = video.getBoundingClientRect();
-  return [Math.max(0, Math.min(65535, Math.round((e.clientX - r.left) / r.width * 65535))),
-          Math.max(0, Math.min(65535, Math.round((e.clientY - r.top) / r.height * 65535)))];
+  const vw = video.videoWidth || r.width, vh = video.videoHeight || r.height;
+  const s = Math.min(r.width / vw, r.height / vh), w = vw * s, h = vh * s;
+  const left = r.left + (r.width - w) / 2, top = r.top + (r.height - h) / 2;
+  const c = v => Math.max(0, Math.min(65535, Math.round(v * 65535)));
+  return [c((x - left) / w), c((y - top) / h)];
 }
-video.addEventListener('mousemove', e => { const [x, y] = norm(e); queue(4, u16(x), u16(y)); });
-video.addEventListener('mousedown', e => queue(5, u8(e.button), u8(1)));
+const locked = () => document.pointerLockElement === video;
+
+// mouse: absolute normally, relative while the pointer is locked (PROTOCOL.md 2.1)
+video.addEventListener('mousemove', e => {
+  if (locked()) { if (e.movementX || e.movementY) queue(3, i16(e.movementX), i16(e.movementY)); }
+  else { const [x, y] = norm(e.clientX, e.clientY); queue(4, u16(x), u16(y)); }
+});
+video.addEventListener('mousedown', e => {
+  if ($('lock').checked && !locked() && live()) { video.requestPointerLock(); }
+  queue(5, u8(e.button), u8(1));
+  e.preventDefault();
+});
 window.addEventListener('mouseup', e => queue(5, u8(e.button), u8(0)));
-video.addEventListener('wheel', e => { queue(6, i16(Math.round(e.deltaX)), i16(Math.round(e.deltaY))); e.preventDefault(); }, { passive: false });
-video.addEventListener('contextmenu', e => e.preventDefault());
-window.addEventListener('keydown', e => { const k = HID[e.code]; if (k !== undefined && !e.repeat) { queue(1, u16(k), u8(0)); e.preventDefault(); } });
-window.addEventListener('keyup', e => { const k = HID[e.code]; if (k !== undefined) { queue(2, u16(k), u8(0)); e.preventDefault(); } });
+document.addEventListener('pointerlockchange', () => log(locked() ? 'mouse locked (Esc to release)' : 'mouse released'));
+video.addEventListener('wheel', e => {
+  const k = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;   // lines / pages -> pixels
+  queue(6, i16(e.deltaX * k), i16(e.deltaY * k));
+  e.preventDefault();
+}, { passive: false });
+// No browser context menu anywhere over the picture: right click, the Menu key and Shift+F10 all
+// belong to the game. Capture phase on the document, so nothing on the page can open it first.
+document.addEventListener('contextmenu', e => { if (e.target === video || live()) e.preventDefault(); }, true);
+
+// keyboard: the physical key (HID code + mods), and separately the character it typed (kind 9)
+const typing = e => e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA');
+const mods = e => (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+const held = new Set();
+window.addEventListener('keydown', e => {
+  if (typing(e) || !live()) return;
+  const k = HID[e.code];
+  if (k !== undefined && !e.repeat) { queue(1, u16(k), u8(mods(e))); held.add(k); }
+  const chars = [...e.key];
+  if (chars.length === 1 && !e.ctrlKey && !e.metaKey) queue(9, u32(chars[0].codePointAt(0)));
+  if (k !== undefined || chars.length === 1 || e.key === 'ContextMenu') e.preventDefault();
+});
+window.addEventListener('keyup', e => {
+  const k = HID[e.code];
+  if (k !== undefined && held.has(k)) { queue(2, u16(k), u8(mods(e))); held.delete(k); e.preventDefault(); }
+});
+// Switching tabs or windows never delivers the key-ups: release everything we said was down.
+window.addEventListener('blur', () => { for (const k of held) queue(2, u16(k), u8(0)); held.clear(); });
+
+// touch: every finger, with its own id (the engine also treats the first one as the mouse)
+function touches(e, phase) {
+  for (const t of e.changedTouches) {
+    const [x, y] = norm(t.clientX, t.clientY);
+    queue(8, u8(t.identifier & 255), u8(phase), u16(x), u16(y));
+  }
+  e.preventDefault();
+}
+video.addEventListener('touchstart', e => touches(e, 0), { passive: false });
+video.addEventListener('touchmove', e => touches(e, 1), { passive: false });
+video.addEventListener('touchend', e => touches(e, 2), { passive: false });
+video.addEventListener('touchcancel', e => touches(e, 3), { passive: false });
+
+// gamepads: W3C standard mapping, a snapshot when it changes and every 250 ms while connected
+const padLast = [];
+function pollPads() {
+  const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+  const now = performance.now();
+  const names = [];
+  for (let i = 0; i < 4; i++) {
+    const g = pads[i];
+    const last = padLast[i];
+    if (!g || !g.connected) {
+      if (last) { queue(7, u8(i), u16(0), i16(0), i16(0), i16(0), i16(0), i16(0), i16(0)); padLast[i] = null; log('gamepad ' + i + ' gone'); }
+      continue;
+    }
+    names.push(i + ': ' + g.id.slice(0, 32) + (g.mapping === 'standard' ? '' : ' (not standard mapping)'));
+    let bits = 0;
+    for (let b = 0; b < 16 && b < g.buttons.length; b++) if (g.buttons[b].pressed) bits |= 1 << b;
+    const ax = k => (g.axes[k] || 0) * 32767;
+    const trig = b => (g.buttons[b] ? g.buttons[b].value : 0) * 32767;
+    const v = [bits, ax(0), ax(1), ax(2), ax(3), trig(6), trig(7)].map(Math.round);
+    const key = v.join(',');
+    if (!last) log('gamepad ' + i + ': ' + g.id);
+    if (live() && (!last || last.key !== key || now - last.at > 250)) {
+      queue(7, u8(i), u16(v[0]), i16(v[1]), i16(v[2]), i16(v[3]), i16(v[4]), i16(v[5]), i16(v[6]));
+      padLast[i] = { key, at: now };
+    } else if (!last) {
+      padLast[i] = { key: '', at: 0 };
+    }
+  }
+  $('pad').textContent = names.length ? 'pad ' + names.join(' | ') : '';
+  requestAnimationFrame(pollPads);
+}
+requestAnimationFrame(pollPads);
 </script>
 </body>
 </html>

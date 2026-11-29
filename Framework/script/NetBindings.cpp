@@ -344,8 +344,13 @@ void NetSpawn (tb::Call* call, void*) {
     if (tb::ArgCount(call) > 1 && tb::ArgType(call, 1) == tb::Type::Vector3) { const tb::Vec3 v = tb::ArgVector3(call, 1); pos = XMFLOAT3(v.x, v.y, v.z); }
     if (tb::ArgCount(call) > 2 && tb::ArgType(call, 2) == tb::Type::Quaternion) { const tb::Quat q = tb::ArgQuaternion(call, 2); rot = XMFLOAT4(q.x, q.y, q.z, q.w); }
     const uint32_t owner = tb::ArgCount(call) > 3 ? uint32_t(tb::ArgInt(call, 3)) : 0;
+    // Optional: the owner drives it (a player's vehicle), and the components only the owner's
+    //	machine runs (its input, HUD) - Replication::Options.
+    net::Replication::Options options;
+    options.ownerAuthority = tb::ArgCount(call) > 4 && tb::ArgBool(call, 4);
+    if (tb::ArgCount(call) > 5) options.localOnly = tb::ArgString(call, 5);
     if (tb::Failed(call)) return;
-    const Entity e = net::Replication::Get().Spawn(path, pos, rot, owner);
+    const Entity e = net::Replication::Get().Spawn(path, pos, rot, owner, &options);
     tb::Return(call, e == INVALID_ENTITY ? tb::Value::Null() : EntityValue(e));
 }
 
@@ -359,6 +364,25 @@ void NetIsOwner (tb::Call* call, void*) {
     tb::ReturnBool(call, net::Replication::Get().NetId(e) != 0 && owner != 0 && owner == Session().LocalClientId());
 }
 
+// The replicated objects this machine has, by index (a script walks them: aircraft, players' vehicles).
+void NetObjectCount (tb::Call* call, void*) {
+    tb::ReturnInt(call, int64_t(net::Replication::Get().List().size()));
+}
+void NetObjectAt (tb::Call* call, void*) {
+    const int64_t i = tb::ArgInt(call, 0);
+    if (tb::Failed(call)) return;
+    const std::vector<net::Replication::Info> list = net::Replication::Get().List();
+    if (i < 0 || i >= int64_t(list.size())) { tb::Return(call, tb::Value::Null()); return; }
+    tb::Return(call, EntityValue(list[size_t(i)].entity));
+}
+// What a spawned object was made from ("factory:<name>" or a .sttd path); "" for a placed one.
+void NetTemplateOf (tb::Call* call, void*) {
+    const Entity e = ObjectArg(call, 0);
+    if (tb::Failed(call)) return;
+    for (const net::Replication::Info& info : net::Replication::Get().List())
+        if (info.entity == e) { tb::ReturnString(call, info.templatePath.c_str()); return; }
+    tb::ReturnString(call, "");
+}
 void NetSetOwner (tb::Call* call, void*) {
     tb::ReturnBool(call, net::Replication::Get().SetOwner(ObjectArg(call, 0), uint32_t(tb::ArgInt(call, 1))));
 }
@@ -440,7 +464,10 @@ void RegisterNetBindings (tb::VM* vm) {
     tb::RegisterFunction(vm, "Net.FireServer", &NetFireServer, nullptr, "(str, any...)");
     tb::RegisterFunction(vm, "Net.FireClient", &NetFireClient, nullptr, "(int, str, any...)");
     tb::RegisterFunction(vm, "Net.FireAllClients", &NetFireAllClients, nullptr, "(str, any...)");
-    tb::RegisterFunction(vm, "Net.Spawn", &NetSpawn, nullptr, "(str, Vector3=, Quaternion=, int=) -> GameObject?");
+    tb::RegisterFunction(vm, "Net.Spawn", &NetSpawn, nullptr, "(str, Vector3=, Quaternion=, int=, bool=, str=) -> GameObject?");
+    tb::RegisterFunction(vm, "Net.ObjectCount", &NetObjectCount, nullptr, "() -> int");
+    tb::RegisterFunction(vm, "Net.ObjectAt", &NetObjectAt, nullptr, "(int) -> GameObject?");
+    tb::RegisterFunction(vm, "Net.TemplateOf", &NetTemplateOf, nullptr, "(GameObject?) -> str");
     tb::RegisterFunction(vm, "Net.Despawn", &NetDespawn, nullptr, "(GameObject?) -> bool");
     tb::RegisterFunction(vm, "Net.Owner", &NetOwner, nullptr, "(GameObject?) -> int");
     tb::RegisterFunction(vm, "Net.IsOwner", &NetIsOwner, nullptr, "(GameObject?) -> bool");

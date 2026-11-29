@@ -113,6 +113,11 @@ editor's history; Play-mode snapshot / restore covers what a scenario changed.
 
 ## Garuda Redact link
 
+Live view DONE 2026-11-28 ahead of the scenario work, against a dev build (dev/LiveLink: `live.open`,
+shared-memory camera / time / pictures; GR's "Stratary Live" clip, free or stepped through
+PlayControl). GR's own env: `Projects/GarudaEnv` (Stratary only, started by GR when no env runs). Still to do: scenario / camera selection by name, Edit Scene, plate background,
+`render_range` bake.
+
 - GR's Stratary clip names a scene + scenario + camera; GR's playhead drives the scenario time over the
   editor bridge when "Edit Scene" opened the editor from GR.
 - GR can send the shot camera (keyframed or tracked in GR) to a locked Camera track, and the live
@@ -131,9 +136,42 @@ Needed for GR users (and Stratary's own users) without a dev build:
 3. Bridge commands for GR: set time, lock camera, plate background, render a range (movie render mode).
 4. Packaged as an optional download (editor exe + shader cache).
 
+## Built (2026-11-29, v1)
+
+Saved in a **.gr3ds** (not a separate .stscn - user's choice): one file = scene + embedded resources
++ scenarios. Layout in `Framework/io/Gr3ds.h` ("GR3D", version 1, small NBT header first - name,
+scenarios, cameras {guid, name} - then zstd(.wiscene with EMBED_FILE_DATA)). Garuda Redact reads the
+header alone to list scenarios / cameras.
+
+- `Framework/scenario/Scenario.*` - pure model (no engine): Track types Transform (pos / quat slerp /
+  scale), Camera Cuts, Activation, Event, Lens (fov / focal / aperture), Light (colour / intensity);
+  keys in seconds with GR's cubic-bezier ease + hold; bindings by EntityGUID; NBT save / load.
+  `tests/scenario_test.cpp` (ctest `scenario_test`).
+- `Framework/scenario/ScenarioPlayer.*` - applies the active scenario: an AppSystem ("scenario",
+  order -100), PreUpdate evaluates before the scene update (only when time / data changed), Update
+  drives the game camera through the cut camera (`CameraManager::SetOverride` makes `Main()` return
+  nullptr so stMainCamera / stChaseCamera stand down; `DriveFromEntity`). Preview originals kept by
+  GUID and put back by `StopPreview` (editor save of .stsd / .wiscene, scenario switch). Events fire
+  only in Play mode, playing forward, via `ScriptComponent::CallEvent`.
+- `Framework/scenario/Gr3dsScene.*` - SaveGr3ds / LoadGr3ds (blob through a temp .wiscene into
+  LoadModel), OpenGr3dsScene (register FileScene + load). `SceneFile` accepts .gr3ds (also
+  `--scene-file=x.gr3ds`); `ResolveSceneFile` keeps a .gr3ds path as given.
+- `Framework/devui/imscenario.*` - the Scenario panel (docked with Resources): scenario picker /
+  New / Rename / Delete, play / stop / loop, Record (gizmo release keys the transform), Key (K),
+  + Track, Snap, Pilot cut, length, fps, timecode; rows with diamonds / cut bars / activation bars /
+  event markers; scrub on ruler or empty row; drag keys (snap to frames); Del; right-click eases
+  (Linear / In / Out / In-Out / Hold), Update from scene, cut camera, bar end, marker function;
+  drag an entity from the Hierarchy = Transform track. Every edit = one undo step (PushCustom).
+  File > Open GR Scene / Save As GR Scene; Ctrl+S goes back to the open .gr3ds.
+- Bridge (`Framework/scenario/ScenarioBridge.*`): gr3ds.open / save / info, scenario.list / new /
+  activate / delete / set_time / play / key / cut / bar / marker.
+- Checked: scenario_test; bridge probe against GarudaEnv (keys, scrub both ways exact, save,
+  info, reopen in a fresh env = same values). Not yet: Camera Cuts on a real camera, the panel by
+  hand, Event markers in Play mode.
+
 ## Order
 
-1. Camera Cuts + Transform + Activation + Event tracks, Record mode, save / load, play in game.
+1. Camera Cuts + Transform + Activation + Event tracks, Record mode, save / load, play in game. (DONE v1, above)
 2. Animation track, Sound track, the Recorder (Sim Recording).
 3. Property tracks, curve editor.
 4. The GR link (time sync, camera, plate, render range) - with the editor release above.

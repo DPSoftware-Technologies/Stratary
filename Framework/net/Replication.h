@@ -23,6 +23,14 @@
 // NetVars      small named values on a net object (SetVar on the server, GetVar anywhere),
 //              with a change callback - game state that is not a component.
 //
+// streams    live data beside the transform from whoever drives an object (a vehicle's
+//              controls, rotor speed, velocities): 20 Hz, unreliable, latest wins (SetStream).
+// factories    objects a game builds in C++ rather than from a template: Spawn("factory:<name>")
+//              calls the function registered under that name on every machine (RegisterFactory).
+// world frame  large-world roots travel in a frame every machine agrees on (SetWorldFrame), so
+//              machines whose scene origin differs (a geo map re-centred under each player)
+//              still put an object in the same place. Unset = scene coordinates as they are.
+//
 // A joining client gets the whole state (binds, spawns, transforms). Offline, nothing happens:
 // objects register and wait, so a session started at runtime picks them up.
 //
@@ -59,7 +67,17 @@ enum ReplicationMessage : uint8_t {
     MsgNetOwner = 25,            // S->C reliable: u32 net id, u32 owner
     MsgNetState = 26,            // S->C reliable: u32 net id, u8 component, u32 n, n bytes (a wi::Archive)
     MsgNetVar = 27,              // S->C reliable: u32 net id, str name, value
+    MsgNetStream = 28,           // S->C unreliable: u16 n, n x (u32 net id, blob)
+    MsgNetOwnerStream = 29,      // C->S unreliable: u16 n, n x (u32 net id, blob)
 };
+
+// The shared frame for large-world roots: toShared turns this machine's scene position and
+//	rotation into it, fromShared back. Both in place. Either unset = identity.
+struct WorldFrame {
+    std::function<void(double& x, double& y, double& z, XMFLOAT4& rotation)> toShared;
+    std::function<void(double& x, double& y, double& z, XMFLOAT4& rotation)> fromShared;
+};
+void SetWorldFrame (WorldFrame frame);
 
 // A NetVar's value: what a script can put on a net object and read everywhere.
 struct NetValue {
@@ -76,7 +94,8 @@ struct NetValue {
     bool operator== (const NetValue& o) const;
 };
 
-// A local transform as it travels. Large-world roots carry their absolute double position.
+// A local transform as it travels. Large-world roots carry their absolute double position, in
+//	the shared world frame (SetWorldFrame) - ToScene gives it back in this machine's scene.
 struct NetTransform {
     bool largeWorld = false;
     double px = 0, py = 0, pz = 0;
@@ -85,6 +104,7 @@ struct NetTransform {
 
     static NetTransform From (const wi::scene::TransformComponent& t);
     void ApplyTo (wi::scene::TransformComponent& t) const;
+    void ToScene (double& x, double& y, double& z, XMFLOAT4& rotation) const;
     bool Near (const NetTransform& o) const;   // within a mm / a hundredth of a degree
     void Write (Writer& w) const;
     bool Read (Reader& r);
@@ -122,6 +142,25 @@ public:
     using VarListener = std::function<void(wi::ecs::Entity, const std::string&, const NetValue&)>;
     int AddVarListener (VarListener fn);
     void RemoveVarListener (int handle);
+
+    // C++ spawns: Spawn("factory:<name>", ...) calls `fn` on every machine instead of loading a
+    //	template. It builds the object at this machine's scene position and returns its root.
+    using Factory = std::function<wi::ecs::Entity(const XMFLOAT3& position, const XMFLOAT4& rotation)>;
+    void RegisterFactory (const std::string& name, Factory fn);
+    void UnregisterFactory (const std::string& name);
+
+    // Live data beside the transform, from whoever drives the object (HasAuthority): `write`
+    //	runs there at 20 Hz, `read` on every other machine with the latest that arrived (the
+    //	server too, for a client-driven object). Unreliable: a reader must take any one alone.
+    //	May be set before the entity is a net object; ClearStream in the component's Destroy.
+    using StreamWrite = std::function<void(Writer&)>;
+    using StreamRead = std::function<void(Reader&)>;
+    void SetStream (wi::ecs::Entity e, StreamWrite write, StreamRead read);
+    void ClearStream (wi::ecs::Entity e);
+
+    // The shared <-> scene mapping just changed (a geo map re-centred): put every object this
+    //	machine plays back where it now belongs, this frame rather than the next.
+    void RefreshPoses ();
 
     // --- queries (any mode)
     uint32_t NetId (wi::ecs::Entity e) const;
@@ -168,7 +207,10 @@ private:
         bool bound = false;           // client: the server named it
         NetTransform lastSent;
         bool sentOnce = false;
-        std::deque<Sample> samples;   // client: received transforms, oldest first
+        std::deque<Sample> samples;   // received transforms, oldest first (server: of client-driven objects)
+        NetTransform relay;           // server: the owning client's latest transform, passed on
+        bool haveRelay = false;
+        std::vector<uint8_t> streamRelay;   // server: the owning client's latest stream, passed on
         bool proxy = false;           // its rigid body was made kinematic here
         int localOnlyState = -1;      // last enable state applied to options.localOnly (-1 = never)
         bool wasKinematic = false;
@@ -197,7 +239,9 @@ private:
     void ApplyState (Object& o, uint8_t component, const uint8_t* data, size_t size);
     void FireVar (wi::ecs::Entity e, const std::string& name, const NetValue& v);
     void ClientSendOwned ();
-    void ClientPlayback ();
+    void Playback (double at);
+    void SendStreams ();
+    void ReceiveStreams (uint32_t from, Reader& r, bool fromOwner);
     wi::ecs::Entity Instantiate (const std::string& templatePath, const NetTransform& t);
     double Now () const;
 
@@ -214,6 +258,9 @@ private:
     std::unordered_map<uint32_t, Pending> pendingNet_;
     void Bound (Object& o);   // client: o just got its net id - apply what waited for it
     std::unordered_map<std::string, std::unique_ptr<ObjectTemplate>> templates_;
+    std::unordered_map<std::string, Factory> factories_;
+    struct Stream { StreamWrite write; StreamRead read; };
+    std::unordered_map<wi::ecs::Entity, Stream> streams_;
     uint32_t nextNetId_ = 1;
     double epoch_ = 0;
     double serverOffset_ = 0;     // client: server time - local time, smoothed
@@ -223,6 +270,7 @@ private:
     std::vector<std::pair<int, VarListener>> varListeners_;
     int nextListener_ = 1;
     float keyframeTimer_ = 0;
+    double lastPlaybackAt_ = -1.0;
 };
 
 } // namespace st::net

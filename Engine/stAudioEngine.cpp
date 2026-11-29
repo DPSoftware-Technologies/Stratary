@@ -400,6 +400,13 @@ namespace st::audio
 		std::thread simThread;
 		std::atomic<bool> running{ false };
 
+		// Loopback output (EngineConfig::loopback).
+		LPALCRENDERSAMPLESSOFT renderSamples = nullptr;
+		std::thread loopbackThread;
+		std::mutex tapMutex;
+		OutputTapFn tapFn = nullptr;
+		void* tapUser = nullptr;
+
 		// Mix scratch, sized once at Initialize.
 		std::vector<float> monoScratch;
 		std::vector<float> mixL, mixR;
@@ -715,6 +722,38 @@ namespace st::audio
 			}
 		}
 
+		// Pulls the mix out of the loopback device at real-time pace. The device only
+		// advances when rendered, so this thread IS the sound card's clock: the spatial
+		// source's buffers come back processed because of it, and AudioThread refills them.
+		void LoopbackThread()
+		{
+			using clock = std::chrono::steady_clock;
+			const int block = std::max(1, config.sampleRate / 100);   // 10 ms
+			std::vector<float> buffer((size_t)block * 2);
+			const auto period = std::chrono::duration_cast<clock::duration>(
+				std::chrono::duration<double>((double)block / (double)config.sampleRate));
+			auto next = clock::now();
+			while (running.load(std::memory_order_acquire))
+			{
+				const auto now = clock::now();
+				if (now < next)
+				{
+					std::this_thread::sleep_until(next);
+					continue;
+				}
+				// Fell far behind (debugger, a stall): drop the debt instead of bursting.
+				if (now - next > period * 20)
+					next = now;
+				renderSamples(device, buffer.data(), block);
+				{
+					std::lock_guard<std::mutex> lock(tapMutex);
+					if (tapFn != nullptr)
+						tapFn(tapUser, buffer.data(), block);
+				}
+				next += period;
+			}
+		}
+
 		void SimThread()
 		{
 			const float hz = std::max(1.0f, config.simulation.updateRateHz);
@@ -928,6 +967,18 @@ namespace st::audio
 	}
 
 	bool AudioEngine::IsInitialized() const { return impl_->initialized; }
+
+	static std::atomic<bool> g_loopbackRequested{ false };
+	void RequestLoopbackOutput(bool loopback) { g_loopbackRequested.store(loopback); }
+	bool LoopbackOutputRequested() { return g_loopbackRequested.load(); }
+
+	void AudioEngine::SetOutputTap(OutputTapFn fn, void* user)
+	{
+		std::lock_guard<std::mutex> lock(impl_->tapMutex);
+		impl_->tapFn = fn;
+		impl_->tapUser = user;
+	}
+	bool AudioEngine::IsLoopback() const { return impl_->initialized && impl_->config.loopback; }
 	const EngineConfig& AudioEngine::GetConfig() const { return impl_->config; }
 	int AudioEngine::GetSampleRate() const { return impl_->config.sampleRate; }
 	int AudioEngine::GetFrameSize() const { return impl_->config.frameSize; }
@@ -941,7 +992,28 @@ namespace st::audio
 			return true;
 		s.config = config;
 
-		s.device = alcOpenDevice(nullptr);
+		if (config.loopback)
+		{
+			auto openLoopback = (LPALCLOOPBACKOPENDEVICESOFT)alcGetProcAddress(nullptr, "alcLoopbackOpenDeviceSOFT");
+			auto formatSupported = (LPALCISRENDERFORMATSUPPORTEDSOFT)alcGetProcAddress(nullptr, "alcIsRenderFormatSupportedSOFT");
+			s.renderSamples = (LPALCRENDERSAMPLESSOFT)alcGetProcAddress(nullptr, "alcRenderSamplesSOFT");
+			if (openLoopback == nullptr || formatSupported == nullptr || s.renderSamples == nullptr)
+			{
+				wilog_error("stAudioEngine: OpenAL has no ALC_SOFT_loopback - streamed audio disabled.");
+				return false;
+			}
+			s.device = openLoopback(nullptr);
+			if (s.device == nullptr || formatSupported(s.device, config.sampleRate, ALC_STEREO_SOFT, ALC_FLOAT_SOFT) == ALC_FALSE)
+			{
+				wilog_error("stAudioEngine: loopback device refused %d Hz stereo float - streamed audio disabled.", config.sampleRate);
+				if (s.device) { alcCloseDevice(s.device); s.device = nullptr; }
+				return false;
+			}
+		}
+		else
+		{
+			s.device = alcOpenDevice(nullptr);
+		}
 		if (s.device == nullptr)
 		{
 			wilog_warning("stAudioEngine: no OpenAL output device - audio disabled.");
@@ -949,8 +1021,11 @@ namespace st::audio
 		}
 
 		// Ask the driver to run at the mix rate so nothing resamples behind our back.
+		// Loopback must be told the whole format: it has no hardware to ask.
 		const ALCint attributes[] = { ALC_FREQUENCY, config.sampleRate, 0 };
-		s.context = alcCreateContext(s.device, attributes);
+		const ALCint loopbackAttributes[] = { ALC_FORMAT_CHANNELS_SOFT, ALC_STEREO_SOFT,
+			ALC_FORMAT_TYPE_SOFT, ALC_FLOAT_SOFT, ALC_FREQUENCY, config.sampleRate, 0 };
+		s.context = alcCreateContext(s.device, config.loopback ? loopbackAttributes : attributes);
 		if (s.context == nullptr || alcMakeContextCurrent(s.context) == ALC_FALSE)
 		{
 			wilog_error("stAudioEngine: failed to create/activate the OpenAL context.");
@@ -964,7 +1039,7 @@ namespace st::audio
 			name = alcGetString(s.device, ALC_ALL_DEVICES_SPECIFIER);
 		if (name == nullptr)
 			name = alcGetString(s.device, ALC_DEFAULT_DEVICE_SPECIFIER);
-		s.deviceName = name ? name : "default";
+		s.deviceName = config.loopback ? "loopback (streamed)" : (name ? name : "default");
 
 		s.floatSupported = config.floatOutput && alIsExtensionPresent("AL_EXT_FLOAT32") == AL_TRUE;
 
@@ -1025,6 +1100,8 @@ namespace st::audio
 		s.running.store(true, std::memory_order_release);
 		s.audioThread = std::thread([this] { impl_->AudioThread(); });
 		s.simThread = std::thread([this] { impl_->SimThread(); });
+		if (config.loopback)
+			s.loopbackThread = std::thread([this] { impl_->LoopbackThread(); });
 
 		wilog("stAudioEngine: up on \"%s\" (%d Hz, %d-frame blocks x %d, %s output, %d 2D voices, 3D via %s).",
 			s.deviceName.c_str(), config.sampleRate, config.frameSize, (int)s.spatialBuffers.size(),
@@ -1042,6 +1119,7 @@ namespace st::audio
 		s.running.store(false, std::memory_order_release);
 		if (s.audioThread.joinable()) s.audioThread.join();
 		if (s.simThread.joinable()) s.simThread.join();
+		if (s.loopbackThread.joinable()) s.loopbackThread.join();
 		s.initialized = false;
 
 		{

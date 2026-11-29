@@ -81,6 +81,7 @@ namespace wi::graphics
 		uint32_t deviceId = 0;
 		std::string adapterName;
 		std::string driverDescription;
+		uint64_t adapterLuid = 0;   // SIMTARY: which GPU (shared textures only open on the same one)
 		ValidationMode validationMode = ValidationMode::Disabled;
 		AdapterType adapterType = AdapterType::Other;
 
@@ -92,6 +93,13 @@ namespace wi::graphics
 		// Create a buffer with a callback to initialize its data. Note: don't read from callback's dest pointer, reads will be very slow! Use memcpy to write to it to make sure only writes happen!
 		virtual bool CreateBuffer2(const GPUBufferDesc* desc, const std::function<void(void* dest)>& init_callback, GPUBuffer* buffer, const GPUResource* alias = nullptr, uint64_t alias_offset = 0ull) const = 0;
 		virtual bool CreateTexture(const TextureDesc* desc, const SubresourceData* initial_data, Texture* texture, const GPUResource* alias = nullptr, uint64_t alias_offset = 0ull) const = 0;
+		// SIMTARY: open a texture another process created with ResourceMiscFlag::SHARED, from an NT
+		//	handle valid in THIS process (the caller still owns the handle and may close it after).
+		//	desc must be the creator's. Only read it: no barriers are issued for it here, and the
+		//	other process may be reading it too. False on a backend that cannot (Vulkan for now).
+		virtual bool OpenSharedTexture(void* nt_handle, const TextureDesc* desc, Texture* texture) const { return false; }
+		// SIMTARY: the adapter's LUID (DX12), 0 when unknown.
+		constexpr uint64_t GetAdapterLuid() const { return adapterLuid; }
 		virtual bool CreateShader(ShaderStage stage, const void* shadercode, size_t shadercode_size, Shader* shader, const char* entrypoint = "main") const = 0;
 		virtual bool CreateSampler(const SamplerDesc* desc, Sampler* sampler) const = 0;
 		virtual bool CreateQueryHeap(const GPUQueryHeapDesc* desc, GPUQueryHeap* queryheap) const = 0;

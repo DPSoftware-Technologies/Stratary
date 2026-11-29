@@ -23,6 +23,7 @@ namespace wi::audio
 		// has to be built with room for it or a component that asks later gets nothing.
 		config.simulation.reflections = true;
 		config.simulation.pathing = true;
+		config.loopback = st::audio::LoopbackOutputRequested();
 
 		if (!st::audio::AudioEngine::Get().Initialize(config))
 		{

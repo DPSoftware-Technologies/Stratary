@@ -3,12 +3,14 @@
 //
 //   Milistry.exe --scene=vehicletest --stream[=port]
 //       [--stream-size=1280x720] [--stream-fps=60] [--stream-kbps=6000]
-//       [--stream-bind=127.0.0.1] [--stream-window]
+//       [--stream-bind=127.0.0.1] [--stream-window] [--stream-no-audio]
 //
 // The process renders as usual (DirectX 12, a window that is hidden unless --stream-window), and
 // every finished frame is copied into a shared GPU texture and handed to bhs.dll, which encodes it
 // (hardware H.264) and sends it to the browser that opened bhs/web/index.html. Keys, mouse and
 // wheel come back and are fed into wi::input / ImGui as if they came from a local device.
+// Audio: the engine renders its final mix into an OpenAL loopback device instead of a sound
+// card; every 10 ms block goes to bhs.dll (Opus, WebRTC audio track). Nothing plays locally.
 //
 // While no viewer is connected nothing is copied or encoded. Latency note: the frame handed over is
 // two frames old (a ring of three shared textures), so the GPU is certainly done with it.
@@ -32,6 +34,7 @@ struct Options {
     uint32_t kbps = 6000;
     std::string bind = "127.0.0.1";
     bool showWindow = false;
+    bool audio = true;          // --stream-no-audio: keep the local sound card, send no audio
 };
 
 class StreamHost {

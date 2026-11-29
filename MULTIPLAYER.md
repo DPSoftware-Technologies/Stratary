@@ -292,11 +292,32 @@ Net ids are the server's, 32-bit, never reused within a session.
 | 25 Owner | S->C | reliable | u32 net id, u32 owner |
 | 26 State | S->C | reliable | u32 net id, archive bytes (step 2) |
 | 27 Var | S->C | reliable | u32 net id, str name, value (step 2) |
+| 28 Stream | S->C | unreliable | u16 n, n x (u32 net id, blob) - live data from whoever drives the object |
+| 29 OwnerStream | C->S | unreliable | u16 n, n x (u32 net id, blob) - the owner's stream, relayed by the server |
 | 30 Event | both | reliable | str name, u8 n, n x value (step 3) |
 
 Transform on the wire: u8 flags (large-world position, has scale), position (f64 x3 for a
 large-world transform, else f32 x3 `translation_local`), rotation f32 x4, scale f32 x3 if
 flagged. Local transforms are sent, not world: both machines have the same hierarchy.
+A large-world position (and its rotation) goes through `SetWorldFrame` when one is installed,
+so it travels in a frame all machines share - Simtary's `geo/GeoNet.cpp` makes that ECEF
+(y/z swapped to stay left-handed) on a geo map, where every machine re-centres its own scene.
+
+### Additions 2026-11-29 (TestFlightWorld flight multiplayer)
+- **Factories**: `RegisterFactory(name, fn)`; `Spawn("factory:<name>", ...)` calls `fn(position,
+  rotation)` on every machine instead of loading a `.sttd` - for objects a game builds in C++.
+- **Streams**: `SetStream(entity, write, read)` - per-object live data beside the transform
+  (20 Hz, unreliable, latest wins), written on the machine with authority, read everywhere
+  else; the server keeps the owner's latest and passes it on. stFlight streams position,
+  attitude, velocities, rotor rpm, controls and the flight laws' learned state.
+- **World frame**: `SetWorldFrame({toShared, fromShared})` (above); `RefreshPoses()` re-places
+  played-back copies at once when the mapping changes (GeoStream calls it on a re-centre).
+- **Server smoothing**: a client-driven object is now played back on the server (host view)
+  100 ms behind its arrival times, like a client does, and the server relays the owner's raw
+  latest transform rather than its smoothed copy. Previously it snapped at 20 Hz on a host.
+- Ownership handover in flight is a C++ concern of the driving component: stFlight re-inits
+  JSBSim from the last stream when authority arrives (`TakeOver`, rotor run up in place).
+  Verified host <-> client mid-climb at 1300 m: climb rate unchanged, 4 ms on the taker.
 
 ### Not in v2
 Client-side prediction with rollback, lag compensation (hit rewind), delta compression,

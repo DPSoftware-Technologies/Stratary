@@ -2,6 +2,7 @@
 
 #ifdef Simtary_BUILD_DX12
 #include "wiHelper.h"
+#include "wiGraphicsMemoryStats.h" // SIMTARY
 #include "wiTimer.h"
 #include "wiUnorderedSet.h"
 
@@ -1387,6 +1388,7 @@ namespace dx12_internal
 
 		~Resource_DX12()
 		{
+			wi::graphics::memstats::Untrack(this); // SIMTARY
 			std::scoped_lock lck(allocationhandler->destroylocker);
 			uint64_t framecount = allocationhandler->framecount;
 			if (allocation) allocationhandler->destroyer_allocations.push_back(std::make_pair(allocation, framecount));
@@ -2656,6 +2658,7 @@ std::mutex queue_locker;
 			{
 				vendorId = adapterDesc.VendorId;
 				deviceId = adapterDesc.DeviceId;
+				adapterLuid = (uint64_t(uint32_t(adapterDesc.AdapterLuid.HighPart)) << 32) | uint64_t(adapterDesc.AdapterLuid.LowPart);   // SIMTARY
 				wi::helper::StringConvert(adapterDesc.Description, adapterName);
 
 				// Convert the adapter's D3D12 driver version to a readable string like "24.21.13.9793".
@@ -3443,6 +3446,12 @@ std::mutex queue_locker;
 			internal_state->uav_raw.init(this, uav_desc, internal_state->resource.Get());
 		}
 
+		// SIMTARY: per-category VRAM accounting (aliases and reserved resources own no allocation)
+		if (SUCCEEDED(hr) && internal_state->allocation)
+		{
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Classify(*desc), internal_state->allocation->GetSize());
+		}
+
 		return SUCCEEDED(hr);
 	}
 	bool GraphicsDevice_DX12::WrapNativeTexture(ID3D12Resource* resource, const TextureDesc& desc, Texture* texture) const
@@ -3462,6 +3471,24 @@ std::mutex queue_locker;
 		texture->desc = desc;
 		return true;
 	}
+	// SIMTARY: OpenSharedTexture runs CreateTexture with this set, so the imported resource gets the
+	//	same footprints and default descriptors a created one would. Per thread: textures are created
+	//	from loading jobs.
+	static thread_local HANDLE g_importSharedHandle = nullptr;
+
+	bool GraphicsDevice_DX12::OpenSharedTexture(void* nt_handle, const TextureDesc* desc, Texture* texture) const
+	{
+		if (nt_handle == nullptr || desc == nullptr || texture == nullptr)
+			return false;
+		TextureDesc d = *desc;
+		d.misc_flags |= ResourceMiscFlag::SHARED;
+		g_importSharedHandle = (HANDLE)nt_handle;
+		const bool ok = CreateTexture(&d, nullptr, texture);
+		g_importSharedHandle = nullptr;
+		texture->shared_handle = nullptr;   // not ours: the caller owns the handle it passed in
+		return ok && texture->IsValid();
+	}
+
 	bool GraphicsDevice_DX12::CreateTexture(const TextureDesc* desc, const SubresourceData* initial_data, Texture* texture, const GPUResource* alias, uint64_t alias_offset) const
 	{
 		auto internal_state = wi::allocator::make_shared<Resource_DX12>();
@@ -3729,7 +3756,17 @@ std::mutex queue_locker;
 				allocationDesc.ExtraHeapFlags |= D3D12_HEAP_FLAG_SHARED;
 			}
 
-			if (alias == nullptr)
+			if (g_importSharedHandle != nullptr)
+			{
+				// SIMTARY: the memory belongs to the process that created it (and whoever else holds it).
+				hr = device->OpenSharedHandle(g_importSharedHandle, PPV_ARGS(internal_state->resource));
+				if (FAILED(hr))
+				{
+					texture->internal_state = {};
+					return false;
+				}
+			}
+			else if (alias == nullptr)
 			{
 				hr = dx12_check(allocationhandler->allocator->CreateResource(
 					&allocationDesc,
@@ -3764,7 +3801,7 @@ std::mutex queue_locker;
 			D3D12_RANGE read_range = {};
 			hr = dx12_check(internal_state->resource->Map(0, &read_range, &texture->mapped_data));
 		}
-		else if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::SHARED))
+		else if (has_flag(texture->desc.misc_flags, ResourceMiscFlag::SHARED) && g_importSharedHandle == nullptr)
 		{
 			hr = dx12_check(allocationhandler->device->CreateSharedHandle(
 				internal_state->resource.Get(),
@@ -3876,6 +3913,12 @@ std::mutex queue_locker;
 			{
 				CreateSubresource(texture, SubresourceType::UAV, 0, -1, 0, -1);
 			}
+		}
+
+		// SIMTARY: per-category VRAM accounting
+		if (SUCCEEDED(hr) && internal_state->allocation)
+		{
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Classify(texture->desc), internal_state->allocation->GetSize(), &texture->desc);
 		}
 
 		return SUCCEEDED(hr);
@@ -4461,6 +4504,12 @@ std::mutex queue_locker;
 		scratch_desc.size = (uint32_t)std::max(internal_state->info.ScratchDataSizeInBytes, internal_state->info.UpdateScratchDataSizeInBytes);
 
 		bvh->size = alignedSize + scratch_desc.size;
+
+		// SIMTARY: per-category VRAM accounting (the scratch buffer below is tracked as a buffer)
+		if (internal_state->allocation)
+		{
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Category::AccelStructure, internal_state->allocation->GetSize());
+		}
 
 		return CreateBuffer(&scratch_desc, nullptr, &internal_state->scratch);
 	}
@@ -5264,6 +5313,7 @@ std::mutex queue_locker;
 			{
 				internal_state->resource->SetName(text);
 			}
+			wi::graphics::memstats::SetName(internal_state, name); // SIMTARY
 		}
 	}
 

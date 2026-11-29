@@ -12,6 +12,7 @@
 #include "terrain/TerrainSystem.h"
 #include "dev/DevBuild.h"
 #include "dev/EditorBridge.h"
+#include "dev/LiveLink.h"
 #include "scene/TemplatePool.h"
 #include "ui/UISystem.h"
 #include "xr/XRSystem.h"
@@ -19,6 +20,7 @@
 #include "scene/SceneFile.h"
 #include "net/NetSession.h"
 #include "stream/StreamHost.h"
+#include "stream/SharedTextureCache.h"
 #include "version.h"   // generated: ST_APP_VERSION
 #include "stRun.h"
 #include "scene/FileScene.h"
@@ -30,6 +32,7 @@
 #include "wiScene.h"
 #include "wiHelper.h"
 #include "wiBacklog.h"
+#include "wiArguments.h"
 
 #include <algorithm>
 
@@ -460,6 +463,17 @@ void st::App::Initialize() {
     // The render interface (render/api) - from here on Framework code draws through it.
     st::render::Install(renderer_.get());
 
+    // --vram-budget=<MB>: behave like a GPU with that much video memory (texture streaming
+    //	drops mips against it, the memory report measures against it). Low-spec testing.
+    {
+        std::string mb;
+        if (wi::arguments::GetArgumentValue("--vram-budget=", mb)) {
+            const uint64_t value = uint64_t(std::strtoull(mb.c_str(), nullptr, 10));
+            renderer_->SetVideoMemoryCap(value * 1024ull * 1024ull);
+            wi::backlog::post("video memory budget capped at " + std::to_string(value) + " MB (--vram-budget)");
+        }
+    }
+
     // Video options (window mode, monitor, resolution, v-sync, frame cap, render
     // scale) before the render path is built, so the canvas is sized from the final
     // window rather than the one st::Run happened to open.
@@ -572,6 +586,7 @@ void st::App::Initialize() {
 
     // Streaming (Simtary/CLOUD.md): --stream, off otherwise. After the device and the window.
     st::stream::StreamHost::Get().Initialize(*this);
+    st::stream::SharedTextureCache::Get().Initialize();   // bhs_texcache on this machine: share decoded textures
 
     // Load the starting scene immediately so entities exist before the first
     // frame's scene->Update() runs.
@@ -761,12 +776,15 @@ void st::App::Update(float dt) {
 
     // Tool requests run here: main thread, between frames, before the scene sees this frame.
     st::dev::EditorBridge::Get().Pump();
+    // A live view an outside tool asked for (dev/LiveLink): its stepped time is set before the scene update.
+    st::dev::LiveLink::Get().Update();
 
     // OpenXR events + (while a session runs) the headset frame loop. xrWaitFrame paces
     // the main loop to the HMD from here.
     st::xr::XRSystem::Get().Update();
     st::net::NetSession::Get().Update(dt);
     st::appsystems::PreUpdateAll(dt);         // plugin services (EOS callbacks fire in here, on this thread)
+    st::stream::SharedTextureCache::Get().Update();
     st::stream::StreamHost::Get().Update();   // the viewer's keys / mouse, before the scene reads input
     // Two blocking waits per frame (xrWaitFrame and the desktop present) land the frame on
     // every other headset interval, so the desktop v-sync is off while a session runs.
@@ -907,6 +925,8 @@ void st::App::Render() {
     editor_.RenderEditorView(lastDt_);
     editor_.RenderCameraViews(lastDt_);
     editor_.RenderTemplatePreviews(lastDt_);
+    // A live view an outside tool asked for (dev/LiveLink): its own path and camera, copied back to it.
+    st::dev::LiveLink::Get().Render(lastDt_);
 
     // The headset's two eyes: their own paths, configured like the game's.
     renderer_->RenderXREyes(lastDt_);
@@ -934,11 +954,13 @@ void st::App::Exit() {
     OnExit();
 
     st::dev::EditorBridge::Get().Stop();
+    st::dev::LiveLink::Get().Shutdown();   // its render path and readbacks, before the device
 
     // The OpenXR session holds the engine's D3D12 device and queue: gone before they are.
     st::xr::XRSystem::Get().Shutdown();
     st::net::NetSession::Get().Shutdown();
     st::stream::StreamHost::Get().Shutdown();
+    st::stream::SharedTextureCache::Get().Shutdown();
 
     // The splash's textures and audio stream, if the game is closed while it is still up.
     splash_.Shutdown();

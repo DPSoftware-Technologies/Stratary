@@ -17,7 +17,10 @@
 //   delivered in place, so a game written this way also runs single-player.
 //
 //   objects
-//     Net.Spawn("templates/x.sttd", Vector3, Quaternion?, owner?) -> GameObject?   server
+//     Net.Spawn("templates/x.sttd", Vector3, Quaternion?, owner?, ownerAuthority?, localOnly?) -> GameObject?
+//                                                          server; "factory:<name>" = a C++ factory
+//     Net.ObjectCount() / ObjectAt(i) -> GameObject?       every replicated object here, by index
+//     Net.TemplateOf(go) -> str                            what it was spawned from ("" = placed)
 //     Net.Despawn(go)                                      server
 //     Net.Owner(go) -> int / Net.IsOwner(go) / Net.HasAuthority(go) / Net.SetOwner(go, player)
 //     Net.SetVar(go, "name", value) (server) / Net.GetVar(go, "name") -> any

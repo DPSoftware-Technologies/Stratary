@@ -54,34 +54,54 @@ NetTransform Lerp (const NetTransform& a, const NetTransform& b, float t) {
     return r;
 }
 
+// Function-local: an extension installs it from its own static initialiser.
+WorldFrame& Frame () {
+    static WorldFrame f;
+    return f;
+}
+
 } // namespace
+
+void SetWorldFrame (WorldFrame frame) {
+    Frame() = std::move(frame);
+}
 
 // -------------------------------------------------------------------- transform ---
 
 NetTransform NetTransform::From (const wi::scene::TransformComponent& t) {
     NetTransform n;
     n.largeWorld = t.IsLargeWorld();
+    n.rotation = t.rotation_local;
     if (n.largeWorld) {
         n.px = t.GetWorldPositionX();
         n.py = t.GetWorldPositionY();
         n.pz = t.GetWorldPositionZ();
+        if (Frame().toShared) Frame().toShared(n.px, n.py, n.pz, n.rotation);
     } else {
         n.px = t.translation_local.x;
         n.py = t.translation_local.y;
         n.pz = t.translation_local.z;
     }
-    n.rotation = t.rotation_local;
     n.scale = t.scale_local;
     return n;
 }
 
+void NetTransform::ToScene (double& x, double& y, double& z, XMFLOAT4& r) const {
+    x = px; y = py; z = pz;
+    r = rotation;
+    if (largeWorld && Frame().fromShared) Frame().fromShared(x, y, z, r);
+}
+
 void NetTransform::ApplyTo (wi::scene::TransformComponent& t) const {
+    double x, y, z;
+    XMFLOAT4 r;
+    ToScene(x, y, z, r);
     if (largeWorld) {
-        t.SetWorldPosition(px, py, pz);
+        t.SetWorldPosition(x, y, z);
     } else {
-        t.translation_local = XMFLOAT3((float)px, (float)py, (float)pz);
+        t.translation_local = XMFLOAT3((float)x, (float)y, (float)z);
     }
-    t.rotation_local = rotation;
+    t.rotation_local = r;
     t.scale_local = scale;
     t.SetDirty();
 }
@@ -353,7 +373,45 @@ void Replication::Unregister (Entity e) {
     objects_.erase(it);
 }
 
+void Replication::RegisterFactory (const std::string& name, Factory fn) {
+    factories_[name] = std::move(fn);
+}
+
+void Replication::UnregisterFactory (const std::string& name) {
+    factories_.erase(name);
+}
+
+void Replication::SetStream (Entity e, StreamWrite write, StreamRead read) {
+    if (e == INVALID_ENTITY) return;
+    streams_[e] = Stream{ std::move(write), std::move(read) };
+}
+
+void Replication::ClearStream (Entity e) {
+    streams_.erase(e);
+}
+
 Entity Replication::Instantiate (const std::string& path, const NetTransform& t) {
+    wi::scene::Scene& scene = wi::scene::GetScene();
+    double x, y, z;
+    XMFLOAT4 rot;
+    t.ToScene(x, y, z, rot);
+    if (path.rfind("factory:", 0) == 0) {
+        auto f = factories_.find(path.substr(8));
+        if (f == factories_.end() || !f->second) {
+            Log("no factory '" + path.substr(8) + "' registered here", wi::backlog::LogLevel::Error);
+            return INVALID_ENTITY;
+        }
+        const Entity root = f->second(XMFLOAT3((float)x, (float)y, (float)z), rot);
+        if (wi::scene::TransformComponent* tr = scene.transforms.GetComponent(root)) {
+            // The factory's own scale (and its large-world flag) stay: only the pose travels.
+            if (tr->IsLargeWorld()) tr->SetWorldPosition(x, y, z);
+            else tr->translation_local = XMFLOAT3((float)x, (float)y, (float)z);
+            tr->rotation_local = rot;
+            tr->SetDirty();
+            tr->UpdateTransform();
+        }
+        return root;
+    }
     std::unique_ptr<ObjectTemplate>& tpl = templates_[path];
     if (!tpl) {
         tpl = std::make_unique<ObjectTemplate>();
@@ -365,8 +423,7 @@ Entity Replication::Instantiate (const std::string& path, const NetTransform& t)
             return INVALID_ENTITY;
         }
     }
-    wi::scene::Scene& scene = wi::scene::GetScene();
-    const Entity root = tpl->Instantiate(scene, XMFLOAT3((float)t.px, (float)t.py, (float)t.pz), t.rotation);
+    const Entity root = tpl->Instantiate(scene, XMFLOAT3((float)x, (float)y, (float)z), rot);
     if (wi::scene::TransformComponent* tr = scene.transforms.GetComponent(root)) {
         t.ApplyTo(*tr);
         tr->UpdateTransform();
@@ -421,6 +478,8 @@ bool Replication::SetOwner (Entity e, uint32_t owner) {
     if (o == nullptr || (session_ && session_->IsOnline() && !IsServer())) return false;
     o->owner = owner;
     o->localOnlyState = -1;
+    o->haveRelay = false;
+    o->streamRelay.clear();
     if (IsServer() && o->netId != 0) {
         Writer w(MsgNetOwner);
         w.U32(o->netId);
@@ -712,6 +771,9 @@ void Replication::OnMessage (uint32_t from, uint8_t type, Reader& r) {
             else pendingNet_[netId].state[component].assign(bytes, bytes + n);
             return;
         }
+        case MsgNetStream:
+            ReceiveStreams(from, r, false);
+            return;
         case MsgNetVar: {
             const uint32_t netId = r.U32();
             const std::string name = r.Str();
@@ -739,8 +801,83 @@ void Replication::OnMessage (uint32_t from, uint8_t type, Reader& r) {
             Object* o = FindNet(netId);
             // Only the owner, and only for an object it has authority over.
             if (o == nullptr || o->owner != from || !o->options.ownerAuthority) continue;
-            if (wi::scene::TransformComponent* tr = scene.transforms.GetComponent(o->entity)) t.ApplyTo(*tr);
+            // Passed on as it came; shown here (a host's own view) smoothed like a client does,
+            //	timed by arrival.
+            o->relay = t;
+            o->haveRelay = true;
+            o->samples.push_back({ Now() - epoch_, t });
+            while (o->samples.size() > kMaxSamples) o->samples.pop_front();
         }
+        return;
+    }
+    if (IsServer() && type == MsgNetOwnerStream) ReceiveStreams(from, r, true);
+}
+
+void Replication::ReceiveStreams (uint32_t from, Reader& r, bool fromOwner) {
+    const uint16_t n = r.U16();
+    for (uint16_t i = 0; i < n && r.ok(); ++i) {
+        const uint32_t netId = r.U32();
+        size_t size = 0;
+        const uint8_t* bytes = r.Blob(size);
+        if (!r.ok()) return;
+        Object* o = FindNet(netId);
+        if (o == nullptr || Drives(*o)) continue;
+        if (fromOwner) {
+            if (o->owner != from || !o->options.ownerAuthority) continue;
+            o->streamRelay.assign(bytes, bytes + size);
+        }
+        auto s = streams_.find(o->entity);
+        if (s == streams_.end() || !s->second.read) continue;
+        Reader br(bytes, size);
+        s->second.read(br);
+    }
+}
+
+void Replication::SendStreams () {
+    if (streams_.empty() || session_->GetTransport() == nullptr) return;
+    struct Item { uint32_t netId; uint32_t owner; bool ownerAuthority; std::vector<uint8_t> bytes; };
+    std::vector<Item> items;
+    for (Object& o : objects_) {
+        if (o.netId == 0) continue;
+        auto s = streams_.find(o.entity);
+        if (s == streams_.end()) continue;
+        if (Drives(o)) {
+            if (!s->second.write) continue;
+            Writer w(0);
+            s->second.write(w);
+            items.push_back({ o.netId, o.owner, o.options.ownerAuthority,
+                              std::vector<uint8_t>(w.Bytes().begin() + 1, w.Bytes().end()) });
+        } else if (IsServer() && !o.streamRelay.empty()) {
+            items.push_back({ o.netId, o.owner, o.options.ownerAuthority, o.streamRelay });
+        }
+    }
+    if (items.empty()) return;
+    auto write = [&](Writer& w, const std::vector<const Item*>& list) {
+        w.U16(uint16_t(list.size()));
+        for (const Item* it : list) {
+            w.U32(it->netId);
+            w.Blob(it->bytes.data(), it->bytes.size());
+        }
+    };
+    if (IsServer()) {
+        for (const Peer& p : session_->Peers()) {
+            if (p.clientId == 0) continue;
+            std::vector<const Item*> mine;   // not back to the client that drives it
+            for (const Item& it : items)
+                if (!(it.ownerAuthority && it.owner == p.clientId) && mine.size() < kMaxPerMessage) mine.push_back(&it);
+            if (mine.empty()) continue;
+            Writer w(MsgNetStream);
+            write(w, mine);
+            SendTo(p.connection, w, Delivery::Unreliable);
+        }
+    } else {
+        const std::vector<Peer>& peers = session_->Peers();
+        if (peers.empty()) return;
+        std::vector<const Item*> mine;
+        for (const Item& it : items) if (mine.size() < kMaxPerMessage) mine.push_back(&it);
+        Writer w(MsgNetOwnerStream);
+        write(w, mine);
+        SendTo(peers[0].connection, w, Delivery::Unreliable);
     }
 }
 
@@ -765,10 +902,15 @@ void Replication::Update (float dt) {
             const bool keyframe = keyframeTimer_ >= kKeyframeInterval;
             if (keyframe) keyframeTimer_ = 0;
             ServerSendTransforms(keyframe);
+            SendStreams();
         }
+        Playback(Now() - epoch_ - kInterpDelay);   // client-driven objects, for a host's own view
     } else if (IsClient() && session_->IsReady()) {
-        if (send) ClientSendOwned();
-        ClientPlayback();
+        if (send) {
+            ClientSendOwned();
+            SendStreams();
+        }
+        if (haveOffset_) Playback(Now() + serverOffset_ - kInterpDelay);
     }
 }
 
@@ -781,7 +923,10 @@ void Replication::ServerSendTransforms (bool keyframe) {
         if (o.netId == 0 || !o.options.syncTransform) continue;
         const wi::scene::TransformComponent* tr = scene.transforms.GetComponent(o.entity);
         if (tr == nullptr) continue;
-        const NetTransform t = NetTransform::From(*tr);
+        // A client-driven object: what its owner sent, not the smoothed copy shown here.
+        const bool relayed = !Drives(o) && o.haveRelay;
+        if (!Drives(o) && !relayed) continue;
+        const NetTransform t = relayed ? o.relay : NetTransform::From(*tr);
         if (!keyframe && o.sentOnce && t.Near(o.lastSent)) continue;
         o.lastSent = t;
         o.sentOnce = true;
@@ -884,10 +1029,13 @@ void Replication::ClientSendOwned () {
     SendTo(peers[0].connection, w, Delivery::Unreliable);
 }
 
-void Replication::ClientPlayback () {
-    if (!haveOffset_) return;
+void Replication::RefreshPoses () {
+    if (session_ != nullptr && session_->IsOnline() && lastPlaybackAt_ >= 0.0) Playback(lastPlaybackAt_);
+}
+
+void Replication::Playback (double at) {
+    lastPlaybackAt_ = at;
     wi::scene::Scene& scene = wi::scene::GetScene();
-    const double at = Now() + serverOffset_ - kInterpDelay;
     for (Object& o : objects_) {
         if (o.samples.empty() || Drives(o) || !o.options.syncTransform) continue;
         wi::scene::TransformComponent* tr = scene.transforms.GetComponent(o.entity);

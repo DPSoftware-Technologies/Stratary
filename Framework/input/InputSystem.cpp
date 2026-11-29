@@ -138,13 +138,18 @@ void InputSystem::Update(float dt) {
 
 	// Relative-mouse delta: only meaningful while captured. SDL accumulates motion
 	// between calls, so reading once per frame here is the single consumer.
-	if (relativeActive_ || uiMouseLook_) {
+	if ((relativeActive_ || uiMouseLook_) && !remoteOnly_) {
 		int dx = 0, dy = 0;
 		SDL_GetRelativeMouseState(&dx, &dy);
 		mouseDelta_ = XMFLOAT2((float)dx, (float)dy);
 	} else {
 		mouseDelta_ = XMFLOAT2(0, 0);
 	}
+	// A stream viewer only sends relative motion while it holds a pointer lock, i.e. while it
+	//	is looking around: that counts whether or not this (hidden) window captured the mouse.
+	mouseDelta_.x += remoteDelta_.x;
+	mouseDelta_.y += remoteDelta_.y;
+	remoteDelta_ = XMFLOAT2(0, 0);
 
 	// Publish this frame to the action-map evaluator. Two things cross here, and both
 	//	have to happen on the MAIN thread before any scene component samples:
@@ -189,6 +194,10 @@ void InputSystem::SetMouseCaptured(bool captured) {
 		return;
 	}
 	mouseCaptured_ = captured;
+	if (remoteOnly_) {
+		relativeActive_ = captured;   // the game's view of it; SDL is left alone
+		return;
+	}
 	if (captured && !relativeActive_) {
 		SDL_SetRelativeMouseMode(SDL_TRUE);
 		SDL_GetRelativeMouseState(nullptr, nullptr); // flush the first-frame jump

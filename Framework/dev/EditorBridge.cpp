@@ -20,6 +20,8 @@
 #include "scene/CameraManager.h"
 #include "dev/DevBuild.h"
 #include "dev/NetPlay.h"
+#include "dev/LiveLink.h"
+#include "scenario/ScenarioBridge.h"
 
 #include "stApp.h"
 #include "scene/PlayControl.h"
@@ -48,6 +50,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -277,6 +280,20 @@ bool EditorBridge::Start (App& app, int port) {
 #endif
     std::ofstream(infoFile_, std::ios::trunc) << info.Dump() << "\n";
 
+    // The same, in one known place per user, so a tool that does not know where the game runs
+    // (Garuda Redact's Stratary Live clip) can find every running dev build. Removed in Stop();
+    // a crashed game leaves its file behind, so readers check that the pid is alive.
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA")) {
+        std::error_code ec;
+        const std::filesystem::path dir = std::filesystem::path(local) / "Stratary" / "bridges";
+        std::filesystem::create_directories(dir, ec);
+        info.Set("dir", std::filesystem::absolute(".", ec).generic_u8string());
+        discoveryFile_ = (dir / (std::to_string(GetCurrentProcessId()) + ".json")).string();
+        std::ofstream(discoveryFile_, std::ios::trunc) << info.Dump() << "\n";
+    }
+#endif
+
     running_ = true;
     thread_ = std::thread([this] { ThreadMain(); });
     wi::backlog::post("EditorBridge: listening on 127.0.0.1:" + std::to_string(port_) + " (token in devbridge.json)");
@@ -290,6 +307,7 @@ void EditorBridge::Stop () {
     if (thread_.joinable()) thread_.join();
     std::error_code ec;
     std::filesystem::remove(infoFile_, ec);
+    if (!discoveryFile_.empty()) std::filesystem::remove(discoveryFile_, ec);
 #ifdef _WIN32
     WSACleanup();
 #endif
@@ -1213,6 +1231,46 @@ void EditorBridge::RegisterAll () {
         o.Set("applied", std::move(applied));
         return o;
     });
+    Register("gpu.memory", "{top=20, category?: textures|render_targets|depth_stencil|storage_textures|geometry|buffers|alias_tile_pools|staging|accel_structures, budget_mb?: cap (0 = off)} -> video memory per category + largest resources (MB)",
+        [](const Value& a, std::string& err) {
+        st::render::Renderer& r = st::render::Get();
+        if (a.Has("budget_mb")) r.SetVideoMemoryCap(uint64_t(std::max<int64_t>(0, a["budget_mb"].AsInt(0))) * 1024ull * 1024ull);
+        st::render::Renderer::VideoMemoryReport rep;
+        const size_t top = size_t(std::max<int64_t>(0, a["top"].AsInt(20)));
+        const std::string only = a.Has("category") ? a["category"].AsString() : std::string();
+        if (!r.VideoMemoryDetail(rep, top, only)) { err = "this renderer has no memory report"; return Value(); }
+        auto mb = [](uint64_t b) { return double(b) / (1024.0 * 1024.0); };
+        Value o = Value::Object();
+        o.Set("used_mb", mb(rep.used));
+        o.Set("budget_mb", mb(rep.budget));
+        o.Set("driver_budget_mb", mb(rep.driverBudget));
+        o.Set("cap_mb", mb(rep.cap));
+        o.Set("tracked_mb", mb(rep.tracked));
+        o.Set("untracked_mb", rep.used > rep.tracked ? mb(rep.used - rep.tracked) : 0.0);
+        Value cats = Value::Object();
+        for (const auto& c : rep.categories) {
+            Value e = Value::Object();
+            e.Set("mb", mb(c.bytes));
+            e.Set("count", uint64_t(c.count));
+            cats.Set(c.name, std::move(e));
+        }
+        o.Set("categories", std::move(cats));
+        Value list = Value::Array();
+        for (const auto& it : rep.largest) {
+            Value e = Value::Object();
+            e.Set("name", it.name);
+            e.Set("category", it.category);
+            e.Set("mb", mb(it.bytes));
+            if (it.width > 0) {
+                e.Set("size", std::to_string(it.width) + "x" + std::to_string(it.height));
+                e.Set("mips", uint64_t(it.mips));
+                e.Set("format", it.format);
+            }
+            list.push_back(std::move(e));
+        }
+        o.Set("largest", std::move(list));
+        return o;
+    });
     Register("render.tonemap", "{mode? (0 Reinhard 1 ACES 2 Uchimura 3 AgX 4 AgX Punchy 5 Khronos PBR Neutral 6 Filmic 7 Reinhard Extended), white_point?, exposure?} - the game path's tonemapper; no args: read",
         [&app](const Value& a, std::string& err) {
         auto& path = app.GamePath();
@@ -1498,6 +1556,10 @@ void EditorBridge::RegisterAll () {
         o.Set("wheels", std::move(wheels));
         return o;
     });
+
+    // live.open / live.close / live.status: the game as a live picture source (dev/LiveLink.h)
+    LiveLink::Get().RegisterCommands(*this, app);
+    st::scenario::RegisterBridgeCommands(*this, app);   // scenario.*, gr3ds.*
 }
 
 } // namespace st::dev

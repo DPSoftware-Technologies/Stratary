@@ -226,6 +226,17 @@ namespace wi::input
 	//	triggers the max - so every gamepad binding works from the touch screen. nullptr
 	//	turns it off.
 	void SetVirtualController(const ControllerState* state);
+	// SIMTARY: a remote viewer's gamepad (BHS streaming), merged into player 0 the same way
+	//	as the virtual one but in its own slot, so touch controls and a stream never clobber
+	//	each other. Give it processed values (deadzoned, engine sign convention). nullptr = off.
+	void SetRemoteController(const ControllerState* state);
+	// SIMTARY: false = ignore this machine's keyboard, mouse and pads entirely; only injected input
+	//	(InjectButton, AddMouseMoveDeltaEvent / AddMouseScrollEvent, the virtual and remote pads)
+	//	counts. A streamed session (BHS) runs in a hidden window while someone uses the machine for
+	//	other things - Windows reads keys globally (GetAsyncKeyState, Raw Input) and XInput ignores
+	//	focus, so without this whatever they typed elsewhere drove the game.
+	void SetLocalDevicesEnabled(bool enabled);
+	bool LocalDevicesEnabled();
 	// check if a button has been just released
 	bool Release(BUTTON button, int playerindex = 0);
 	// check if a button is held down

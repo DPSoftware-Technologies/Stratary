@@ -79,6 +79,9 @@ namespace wi::input
 	bool injected_buttons[BUTTON_ENUM_SIZE] = {}; // SIMTARY: see InjectButton
 	ControllerState virtual_pad;                  // SIMTARY: see SetVirtualController
 	bool virtual_pad_active = false;
+	ControllerState remote_pad;                   // SIMTARY: see SetRemoteController
+	bool remote_pad_active = false;
+	std::atomic<bool> local_devices{ true };      // SIMTARY: see SetLocalDevicesEnabled
 
 #ifdef SDL2
 	static SDL_Cursor* cursor_table_original[] = {
@@ -276,6 +279,15 @@ namespace wi::input
 		wi::input::sdlinput::GetKeyboardState(&keyboard);
 #endif
 		
+		// SIMTARY: remote-only input - drop what this machine's own devices reported.
+		if (!local_devices.load(std::memory_order_relaxed))
+		{
+			const XMFLOAT2 keep = mouse.position;
+			mouse = MouseState();
+			mouse.position = keep;
+			keyboard = KeyboardState();
+		}
+
 		for (auto& x : mouse_move_events)
 		{
 			mouse.delta_position.x += x.x;
@@ -578,8 +590,8 @@ namespace wi::input
 			}
 		}
 
-		// SIMTARY: on-screen touch controls, merged into player 0.
-		if (virtual_pad_active)
+		// SIMTARY: on-screen touch controls and a stream viewer's pad, merged into player 0.
+		auto mergePad = [&](const ControllerState& pad)
 		{
 			if (controllers.empty())
 			{
@@ -589,12 +601,25 @@ namespace wi::input
 			}
 			ControllerState& st = controllers[0].state;
 			auto larger = [](XMFLOAT2 a, XMFLOAT2 b) { return (b.x * b.x + b.y * b.y > a.x * a.x + a.y * a.y) ? b : a; };
-			st.buttons |= virtual_pad.buttons;
-			st.thumbstick_L = larger(st.thumbstick_L, virtual_pad.thumbstick_L);
-			st.thumbstick_R = larger(st.thumbstick_R, virtual_pad.thumbstick_R);
-			st.trigger_L = std::max(st.trigger_L, virtual_pad.trigger_L);
-			st.trigger_R = std::max(st.trigger_R, virtual_pad.trigger_R);
+			st.buttons |= pad.buttons;
+			st.thumbstick_L = larger(st.thumbstick_L, pad.thumbstick_L);
+			st.thumbstick_R = larger(st.thumbstick_R, pad.thumbstick_R);
+			st.trigger_L = std::max(st.trigger_L, pad.trigger_L);
+			st.trigger_R = std::max(st.trigger_R, pad.trigger_R);
+			st.thumbstick_L_raw = larger(st.thumbstick_L_raw, pad.thumbstick_L_raw);
+			st.thumbstick_R_raw = larger(st.thumbstick_R_raw, pad.thumbstick_R_raw);
+			st.trigger_L_raw = std::max(st.trigger_L_raw, pad.trigger_L_raw);
+			st.trigger_R_raw = std::max(st.trigger_R_raw, pad.trigger_R_raw);
+		};
+		if (!local_devices.load(std::memory_order_relaxed))
+		{
+			for (auto& c : controllers)
+				c.state = ControllerState();
 		}
+		if (virtual_pad_active)
+			mergePad(virtual_pad);
+		if (remote_pad_active)
+			mergePad(remote_pad);
 
 		for (auto iter = inputs.begin(); iter != inputs.end();)
 		{
@@ -736,6 +761,10 @@ namespace wi::input
 			if (button == MOUSE_SCROLL_AS_BUTTON_DOWN)
 			{
 				return mouse.delta_wheel < -0.1f;
+			}
+			if (!local_devices.load(std::memory_order_relaxed))
+			{
+				return false;   // SIMTARY: remote-only - the global key / button state is someone else's
 			}
 
 			uint16_t keycode = (uint16_t)button;
@@ -1922,6 +1951,21 @@ namespace wi::input
 	{
 		virtual_pad_active = state != nullptr;
 		virtual_pad = state != nullptr ? *state : ControllerState();
+	}
+
+	void SetLocalDevicesEnabled(bool enabled)
+	{
+		local_devices.store(enabled);
+	}
+	bool LocalDevicesEnabled()
+	{
+		return local_devices.load();
+	}
+
+	void SetRemoteController(const ControllerState* state)
+	{
+		remote_pad_active = state != nullptr;
+		remote_pad = state != nullptr ? *state : ControllerState();
 	}
 
 	void InjectButton(BUTTON button, bool down)

@@ -142,6 +142,24 @@ with someone qualified before launch.
 - Transport: WebRTC; **libdatachannel** (MPL-2.0, small) is the first candidate. Google libwebrtc is
   too large to start with.
 
+## VRAM between sessions (2026-11-28)
+
+Sessions are separate processes (a crash loses one session), so by default each holds its own copy of
+every texture, and their sum can exceed the GPU: Windows then pages VRAM to system RAM and every session
+on that GPU stutters. Four layers keep that from happening:
+
+1. **Smaller per session.** Block-compress everything read-only: GeoStream map tiles were uncompressed
+   RGBA8 (1388 MB of TFW's 2117 MB); as BC1 they are 189 MB and a session is 902 MB.
+2. **Shared read-only textures.** `bhs_texcache.exe` (bhs/tools/texcache, protocol `include/bhs_texcache.h`)
+   lets processes on one GPU open the textures another already built (Stratary `stream/SharedTextureCache`,
+   resource-manager hook). Keyed by content, so different games share identical assets. TFW: 2nd and later
+   sessions 719 MB; the first pays ~125 MB extra for the shared allocations.
+3. **Admission control (node agent, not built).** Measure VRAM per session at start-up, read the GPU's
+   budget, answer `capacity_full` instead of launching a session that does not fit.
+4. **Caps and priority (not built).** Pass each session its share as `--vram-budget`; fixed pools (terrain
+   atlas 768 MB, geometry block 256 MB) must honour it first. Idle / warm sessions get low residency
+   priority so the active player keeps their memory.
+
 ## Capacity (measured, not configured)
 
 The node agent benchmarks on start-up: render time, encode time and VRAM per session, and reports

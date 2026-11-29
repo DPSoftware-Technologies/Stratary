@@ -70,6 +70,7 @@ private:
     App* app_ = nullptr;
     int  port_ = 0;
     std::string infoFile_ = "devbridge.json";
+    std::string discoveryFile_;   // %LOCALAPPDATA%/Stratary/bridges/<pid>.json (Windows)
     std::string token_;
     std::atomic<bool> running_{ false };
     std::thread thread_;

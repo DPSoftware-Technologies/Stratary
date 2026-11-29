@@ -24,18 +24,34 @@ WebSocket, subprotocol `bhs.v1`, TLS required in production. Every message is a 
 
 | type | from | fields | meaning |
 |---|---|---|---|
-| `hello` | viewer | `protocol:1`, `token`, `app`, `scenario`, `params{}`, `caps{video:["h264"],audio:["opus"],voice:bool}` | start; `token` is the provider's signed token (section 4) |
-| `welcome` | gateway | `viewer`, `session`, `ice_servers[]`, `state` (`starting` / `ready`), `limits{}` | accepted; `ice_servers` carries TURN credentials |
+| `hello` | viewer | `protocol:1`, `token`, `app`, `scenario`, `params{}`, `caps{video:["h264"],audio:["opus"],voice:bool}`, `resume?` | start; `token` is the provider's signed token (section 4); `resume` = the last `resume_token` to get the same seat back |
+| `welcome` | gateway | `viewer`, `session`, `ice_servers[]`, `state` (`starting` / `ready`), `limits{}`, `resume_token`, `grace_s`, `resumed` | accepted; `ice_servers` carries TURN credentials; see Reconnect below |
 | `state` | gateway | `session`, `state`, `progress` (0..1) | session starting or loading |
 | `offer` / `answer` | either | `sdp` | normal WebRTC negotiation |
 | `candidate` | either | `candidate` | trickle ICE |
 | `attach` | viewer | `session` | join an existing session as another viewer (multi-view) |
-| `bye` | either | `reason` | end the viewer connection |
+| `bye` | either | `reason` | end the viewer connection for good (no grace period) |
 | `error` | either | `code`, `message` | see error codes |
 
 Order: `hello` -> `welcome` -> (`state` while the session starts) -> `offer` from the gateway side
 (the node is the offerer) -> `answer` -> `candidate`s both ways. The viewer gets video as soon as
 media flows; the first video frames may be the loading screen while the scene loads.
+
+### Reconnect (decided 2026-11-28)
+
+A viewer whose connection drops (tab refreshed, network lost, ICE failed or disconnected for 5 s)
+is SUSPENDED, not removed: its seat - viewer id, player, whatever the application keeps for it - is
+held for `grace_s` seconds (node default 30). The application is told (`BHS_VIEWER_SUSPENDED`) and
+releases the viewer's held input. A `hello` carrying `resume` = the `resume_token` of the last
+`welcome` within that time gets the same `viewer` id back (`resumed: true`, `BHS_VIEWER_RESUMED`)
+and a fresh offer. Tokens are one-time: every `welcome` carries a new one, and the viewer keeps only
+the latest (the reference viewer keeps it in `sessionStorage`, per node URL, and retries with
+backoff 1, 2, 4, 8 s until the grace period is over). An unknown or expired token is not an error:
+the hello is served as a new viewer (`resumed: false`). `bye` ends the seat at once.
+
+While the node serves one viewer, a hello WITHOUT a valid token replaces the current viewer (which
+gets error `replaced`) - the newest connection wins, so a player is never locked out of their own
+session.
 
 ## 2. Data channels (viewer <-> session, over WebRTC)
 
@@ -60,6 +76,22 @@ payload:
 | 6 | wheel | `i16 dx, i16 dy` |
 | 7 | gamepad | `u8 pad, u16 buttons, i16 axes[6]` (state, not delta) |
 | 8 | touch | `u8 id, u8 phase, u16 x, u16 y` |
+| 9 | text | `u32 codepoint` (the character a key press typed: layout, shift and IME applied) |
+
+All multi-byte fields are little-endian.
+
+- `mods` (key events): bit 0 shift, 1 ctrl, 2 alt, 3 meta. A key event names the PHYSICAL key; what it
+  types travels separately as kind 9, so games read keys by position and text fields get the
+  viewer's own layout.
+- Mouse `button`: 0 left, 1 middle, 2 right, 3 back, 4 forward. Relative motion (3) is sent while the
+  viewer holds a pointer lock, absolute (4) otherwise.
+- Gamepad `buttons`: bit n = button n of the W3C Gamepad "standard" mapping (0 A/cross, 1 B/circle,
+  2 X/square, 3 Y/triangle, 4 LB, 5 RB, 6 LT, 7 RT, 8 back/select, 9 start, 10 left stick, 11 right
+  stick, 12-15 d-pad up/down/left/right). `axes`: left x, left y, right x, right y in
+  -32767..32767 with y DOWN positive (as the browser reports them), then left and right trigger in
+  0..32767. Sent when it changes and at least every 250 ms while a pad is connected; a pad that
+  disconnects is sent once with everything zero.
+- Touch `phase`: 0 start, 1 move, 2 end, 3 cancel. `id` is stable for one finger's contact.
 
 The receiver drops frames whose `seq` is older than the newest seen. Gamepad state is a snapshot so
 a lost frame costs nothing.
@@ -155,5 +187,4 @@ Plain C, no exceptions or runtime types across it, so an engine built without RT
 - Whether the gateway is part of the reference node agent or a separate program.
 - Clipboard and file transfer (only if a provider asks).
 - AV1 / HEVC negotiation details.
-- Reconnect: whether a viewer may resume a session after a dropped connection (likely yes, within
-  a grace period, same `session` and a one-time resume token).
+- (decided 2026-11-28, see Reconnect in section 1)

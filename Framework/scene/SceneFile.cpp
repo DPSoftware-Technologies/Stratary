@@ -1,5 +1,6 @@
 #include "scene/SceneFile.h"
 #include "io/asset/AssetSystem.h"
+#include "scenario/Gr3dsScene.h"
 #include "wiHelper.h"
 #include "wiBacklog.h"
 
@@ -22,7 +23,7 @@ void EndMapEntityLog () { g_mapLogActive = false; }
 const std::vector<wi::ecs::Entity>& MapEntityLog () { return g_mapLog; }
 
 bool IsSceneFileExtension (const std::string& extensionLower) {
-    return extensionLower == "stsd" || extensionLower == "wiscene";
+    return extensionLower == "stsd" || extensionLower == "wiscene" || extensionLower == "gr3ds";
 }
 
 std::string SceneNameFromFile (const std::string& path) {
@@ -35,6 +36,9 @@ std::string ResolveSceneFile (const std::string& pathOrStem, const std::string& 
     // two forms of a map exists depends on whether the build has packed yet.
     std::string base = pathOrStem;
     const std::string ext = wi::helper::toLower(wi::helper::GetExtensionFromFileName(base));
+    // A .gr3ds has one form only (it is never packed): taken as named.
+    if (ext == "gr3ds")
+        return wi::helper::FileExists(base) ? base : std::string();
     if (IsSceneFileExtension(ext))
         base = wi::helper::RemoveExtension(base);
 
@@ -89,6 +93,9 @@ LoadedSceneFile LoadSceneFileFlat (wi::scene::Scene& target,
     // attached = false is the whole point of this function - see the header.
     if (extension == "stsd") {
         st::AssetSystem::Get().LoadScene(temporary, path, transform, false, progress, &out.error);
+    } else if (extension == "gr3ds") {
+        // scene + resources + scenarios in one file (Garuda Redact's 3D scene)
+        st::scenario::LoadGr3ds(temporary, path, &out.error);
     } else {
         wi::scene::LoadModel(temporary, path, transform, false, progress);
     }

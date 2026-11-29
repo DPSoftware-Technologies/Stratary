@@ -30,6 +30,8 @@
 #include "wiBacklog.h"
 #include <SDL.h>
 #include "dev/NetPlay.h"
+#include "scenario/Gr3dsScene.h"
+#include "scenario/ScenarioPlayer.h"
 #include <filesystem>
 #include "wiEnums.h"
 #include "wiMath.h"
@@ -568,6 +570,7 @@ void st::EditorUI::BuildDefaultLayout(ImGuiID dockspaceID, ImVec2 size)
 	ImGui::DockBuilderDockWindow(kHierarchy, right);
 	ImGui::DockBuilderDockWindow(kProperties, rightBottom);
 	ImGui::DockBuilderDockWindow(kResources, bottom);
+	ImGui::DockBuilderDockWindow(ScenarioPanel::kWindowName, bottom);
 	// Both viewports land in the centre node, so they come up as tabs and either can be
 	// pulled out into a split by hand.
 	ImGui::DockBuilderDockWindow(kGameViewport, centre);
@@ -638,6 +641,13 @@ void st::EditorUI::DrawDockHost(App& app, wi::scene::Scene& scene)
 							"alone.", resourceDir.c_str());
 				}
 			}
+			ImGui::Separator();
+			if (ImGui::MenuItem("Open GR Scene (.gr3ds)...", nullptr, false, !gr3dsOpenDialog_))
+				RequestOpenGr3ds();
+			if (ImGui::MenuItem("Save As GR Scene (.gr3ds)..."))
+				RequestSaveAs("gr3ds");
+			if (ImGui::IsItemHovered())
+				ImGui::SetTooltip("One file: the scene, every resource it uses, and its scenarios.\nGaruda Redact's Stratary clips open these.");
 			ImGui::Separator();
 			if (ImGui::MenuItem("Export .wiscene..."))
 				RequestSaveAs("wiscene");
@@ -739,6 +749,7 @@ void st::EditorUI::DrawDockHost(App& app, wi::scene::Scene& scene)
 			ImGui::MenuItem("Hierarchy", nullptr, &showHierarchy_);
 			ImGui::MenuItem("Properties", nullptr, &showProperties_);
 			ImGui::MenuItem("Template Pools", nullptr, &showPools_);
+			ImGui::MenuItem("Scenario", nullptr, &showScenario_);
 			ImGui::Separator();
 			if (ImGui::MenuItem("Reset Layout"))
 				resetLayout_ = true;
@@ -1844,8 +1855,17 @@ void st::EditorUI::SaveScene(wi::scene::Scene& scene, const std::string& path)
 		}
 	}
 
-	const bool ok = (ext == "wiscene") ? SaveSceneArchive(scene, path)
-	                                   : SaveSceneDescriptor(scene, path);
+	bool ok = false;
+	if (ext == "gr3ds") {
+		// scene + resources + scenarios in one file (Garuda Redact's 3D scene)
+		std::string gerr;
+		ok = st::scenario::SaveGr3ds(scene, path, &gerr);
+		lastSaveMessage_ = ok ? "saved " + wi::helper::GetFileNameFromPath(path) + " (.gr3ds)" : "SAVE FAILED: " + gerr;
+	} else {
+		// animated values must not land in the scene file
+		st::scenario::ScenarioPlayer::Get().StopPreview(scene);
+		ok = (ext == "wiscene") ? SaveSceneArchive(scene, path) : SaveSceneDescriptor(scene, path);
+	}
 
 	for (wi::Archive& archive : chunkArchives)
 	{
@@ -2547,6 +2567,26 @@ void st::EditorUI::DrawMapSaveConfirm(wi::scene::Scene& scene)
 	ImGui::EndPopup();
 }
 
+void st::EditorUI::RequestOpenGr3ds()
+{
+	if (gr3dsOpenDialog_)
+		return;
+	gr3dsOpenDialog_ = true;
+	wi::helper::FileDialogParams params;
+	params.type = wi::helper::FileDialogParams::OPEN;
+	params.description = "GR 3D scene (*.gr3ds)";
+	params.extensions.push_back("gr3ds");
+	wi::helper::FileDialog(params,
+		[this](std::string fileName) {
+			std::lock_guard<std::mutex> lock(gr3dsOpenMutex_);
+			gr3dsOpenPath_ = fileName;
+			gr3dsOpenDialog_ = false;
+		},
+		[this]() {
+			gr3dsOpenDialog_ = false;
+		});
+}
+
 void st::EditorUI::RequestSaveAs(const char* defaultExt)
 {
 	if (saveDialogOpen_ || RefuseSaveInPlayMode())
@@ -2578,6 +2618,13 @@ void st::EditorUI::RequestSaveAs(const char* defaultExt)
 	{
 		params.description = "Wicked scene archive";
 		params.extensions.push_back("wiscene");
+	}
+	else if (saveDefaultExt_ == "gr3ds")
+	{
+		params.description = "GR 3D scene (*.gr3ds)";
+		params.extensions.push_back("gr3ds");
+		if (!st::scenario::CurrentGr3dsPath().empty())
+			params.default_path = st::scenario::CurrentGr3dsPath();
 	}
 	else
 	{
@@ -2685,6 +2732,21 @@ void st::EditorUI::Draw(App& app, wi::RenderPath3D& gamePath, Entity& selected)
 
 	// Main-thread tail of a Save As dialog that finished on its own thread.
 	FlushPendingSave(scene);
+	{
+		std::string open;
+		{
+			std::lock_guard<std::mutex> lock(gr3dsOpenMutex_);
+			open.swap(gr3dsOpenPath_);
+		}
+		if (!open.empty())
+		{
+			std::string err;
+			if (st::scenario::OpenGr3dsScene(app.sceneManager, open, &err))
+				lastSaveMessage_ = "opening " + wi::helper::GetFileNameFromPath(open);
+			else
+				lastSaveMessage_ = "OPEN FAILED: " + err;
+		}
+	}
 
 	// Entity handles only mean anything inside one loaded scene: a scene switch invalidates
 	//	every step we are holding, so drop them rather than replay them onto strangers.
@@ -2698,6 +2760,17 @@ void st::EditorUI::Draw(App& app, wi::RenderPath3D& gamePath, Entity& selected)
 		//	made Ctrl+S in scene B silently overwrite scene A's file.
 		scenePath_.clear();
 		mapSaveConfirmPath_.clear();
+		// Scenarios belong to the .gr3ds they came from: a .gr3ds load just set them (and
+		//	its path is where Ctrl+S goes); any other scene starts with none.
+		if (st::scenario::ConsumeFreshLoad())
+		{
+			scenePath_ = st::scenario::CurrentGr3dsPath();
+		}
+		else
+		{
+			st::scenario::ScenarioPlayer::Get().Reset(scene, st::scenario::ScenarioSet());
+			st::scenario::SetCurrentGr3dsPath(std::string());
+		}
 	}
 
 	pendingSelection_ = INVALID_ENTITY;
@@ -2827,6 +2900,8 @@ void st::EditorUI::Draw(App& app, wi::RenderPath3D& gamePath, Entity& selected)
 	DrawTemplatePreviews();
 	if (showPools_)
 		DrawPoolsWindow(scene);
+	if (showScenario_)
+		scenarioPanel_.Draw(scene, selected, history_, &showScenario_);
 
 	// The import options panel, drawn last so the modal sits over the whole editor. It also
 	//	has to come after the panels: pressing Import inside it builds entities, and doing that
@@ -2840,6 +2915,7 @@ void st::EditorUI::Draw(App& app, wi::RenderPath3D& gamePath, Entity& selected)
 	{
 		history_.PushTransform(scene, gizmoDragEntity_, GizmoLabel(), gizmoPreDrag_);
 		GizmoPhysicsRelease(scene, gizmoDragEntity_);
+		scenarioPanel_.OnTransformEdited(scene, gizmoDragEntity_, history_);
 		gizmoDragging_ = false;
 	}
 

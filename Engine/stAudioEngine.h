@@ -85,8 +85,22 @@ namespace st::audio
 		int queuedBlocks = 3;
 		int maxVoices2D = 64;         // OpenAL static sources for the 2D pool
 		bool floatOutput = true;      // use AL_EXT_FLOAT32 when the driver has it
+		// Render the final mix into memory instead of a sound card (ALC_SOFT_loopback):
+		// the engine's own thread pulls stereo float blocks at real-time pace and hands
+		// them to the output tap. For streaming (BHS) - it works on a machine with no
+		// audio device, and nothing plays locally.
+		bool loopback = false;
 		SimulationSettings simulation;
 	};
+
+	// Receives the final mix in loopback mode: interleaved stereo float at the engine's
+	// sample rate, called on the engine's loopback thread every ~10 ms. Must not block.
+	using OutputTapFn = void (*)(void* user, const float* interleavedStereo, int frames);
+
+	// Asks for loopback output for the NEXT Initialize (wi::audio::InitializeOpenAL reads
+	// it). Call before the engine starts, e.g. while parsing the command line.
+	void RequestLoopbackOutput(bool loopback);
+	bool LoopbackOutputRequested();
 
 	// Emitter
 	class Emitter
@@ -284,6 +298,10 @@ namespace st::audio
 		float GetMasterVolume() const;
 		void  SetSubmixVolume(Submix submix, float volume01);
 		float GetSubmixVolume(Submix submix) const;
+
+		// Loopback mode only: where the mix goes. Thread-safe; nullptr = discard.
+		void SetOutputTap(OutputTapFn fn, void* user);
+		bool IsLoopback() const;
 
 		// Global pause: stops the device without tearing down any state.
 		void SetPaused(bool paused);

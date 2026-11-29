@@ -60,8 +60,19 @@ public:
 
     static bool IsGameCameraName (const std::string& componentName);
 
-    // The camera component that drives the game camera, nullptr when the scene has none.
+    // The camera component that drives the game camera, nullptr when the scene has none
+    // or while an override (a scenario's Camera Cuts) drives it.
     static GameCameraComponent* Main (wi::scene::Scene& scene);
+
+    // Transient override, never saved: while set, Main() returns nullptr so stMainCamera /
+    // stChaseCamera stand down, and whoever set it drives the game camera itself
+    // (DriveFromEntity after the scene update). INVALID_ENTITY clears it.
+    static void SetOverride (wi::ecs::Entity entity);
+    static wi::ecs::Entity Override ();
+    // Point the game camera (wi::scene::GetCamera()) through `entity`'s world transform
+    // (+Z forward, +Y up, like stMainCamera), with its CameraComponent lens when it has one.
+    // False when the entity has no transform.
+    static bool DriveFromEntity (wi::scene::Scene& scene, wi::ecs::Entity entity);
     static wi::ecs::Entity MainEntity (wi::scene::Scene& scene);
 
     // Make the camera on `entity` the main one. An entity without a camera component gets an

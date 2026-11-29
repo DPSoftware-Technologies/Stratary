@@ -19,6 +19,7 @@
 
 #include <rtc/rtc.hpp>
 #include <nlohmann/json.hpp>
+#include <opus.h>
 
 #include "bhs.h"
 
@@ -30,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <random>
 #include <map>
 #include <mutex>
 #include <string>
@@ -363,12 +365,48 @@ struct Viewer {
     std::shared_ptr<rtc::WebSocket> ws;
     std::shared_ptr<rtc::PeerConnection> pc;
     std::shared_ptr<rtc::Track> track;
+    std::shared_ptr<rtc::Track> audioTrack;   // Opus, PROTOCOL.md 3
     std::shared_ptr<rtc::DataChannel> inputCh, controlCh;
     std::atomic<bool> wantKey{true};
-    std::atomic<bool> closed{false};
+    std::atomic<bool> lost{false};             // the connection is gone (socket closed, ICE failed)
+    std::atomic<bool> leaving{false};          // said bye: no grace period
+    std::atomic<int64_t> disconnectedAt{0};    // ICE "disconnected" since (steady ms), 0 = not
     std::atomic<int> lastSeq{-1};
     uint32_t id = 0;
+    std::string token;                         // one-time resume token (PROTOCOL.md 1)
+    bool suspended = false;                    // under bhs_node::mu
+    Clock::time_point lostAt;
 };
+
+int64_t SteadyMs () {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+std::string NewToken () {
+    static std::mutex m;
+    static std::random_device rd;
+    static std::mt19937_64 gen(((uint64_t(rd()) << 32) ^ rd()) ^ uint64_t(SteadyMs()));
+    std::scoped_lock lock(m);
+    char buf[33];
+    snprintf(buf, sizeof(buf), "%016llx%016llx", (unsigned long long)gen(), (unsigned long long)gen());
+    return buf;
+}
+
+// Ends a viewer's connection without letting its callbacks reach a node that may be about to change
+// or vanish. Never call it holding bhs_node::mu: closing fires callbacks that take it.
+void CloseConnection (const std::shared_ptr<Viewer>& v, const std::shared_ptr<rtc::WebSocket>& keepWs = nullptr) {
+    if (!v) return;
+    for (auto* ch : { v->inputCh.get(), v->controlCh.get() }) {
+        if (ch) ch->resetCallbacks();
+    }
+    if (v->track) v->track->resetCallbacks();
+    if (v->audioTrack) v->audioTrack->resetCallbacks();
+    if (v->pc) {
+        v->pc->resetCallbacks();
+        v->pc->close();
+    }
+    if (v->ws && v->ws != keepWs) v->ws->close();
+}
 
 } // namespace
 
@@ -384,17 +422,28 @@ struct bhs_node {
 
     std::mutex mu;
     std::shared_ptr<Viewer> viewer;
+    uint32_t graceSeconds = 30;
     std::vector<std::shared_ptr<rtc::WebSocket>> sockets;   // the server hands over the only reference
     uint32_t nextViewer = 1;
     std::atomic<bool> hasViewer{false};
 
     std::map<void*, ComPtr<ID3D11Texture2D>> opened;        // shared handle -> D3D11 view of it
     uint64_t frame = 0;
+    Clock::time_point startTime = Clock::now();   // video timestamps are real time since start
     Clock::time_point lastEncode = Clock::now() - std::chrono::hours(1);
     Clock::time_point statsAt = Clock::now();
     int sentFrames = 0;
     int sentBytes = 0;
     double encodeMs = 0;
+
+    // Audio (bhs_node_submit_audio, any one host thread): 48 kHz stereo float in, 20 ms Opus out.
+    constexpr static int kAudioRate = 48000;
+    constexpr static int kAudioFrame = 960;            // 20 ms
+    std::mutex audioMu;
+    OpusEncoder* opus = nullptr;
+    std::vector<float> audioPending;                   // interleaved stereo, < kAudioFrame frames
+    uint64_t audioSamples = 0;                         // frames encoded so far = the audio clock
+    std::vector<unsigned char> opusPacket = std::vector<unsigned char>(4000);
 
     void Send (const std::shared_ptr<rtc::WebSocket>& ws, const json& j) {
         if (ws && ws->isOpen()) ws->send(j.dump());
@@ -435,15 +484,20 @@ void bhs_node::ParseInput (uint32_t viewerId, Viewer& v, const rtc::binary& m) {
             case 5: need = 2; break;
             case 7: need = 15; break;
             case 8: need = 6; break;
+            case 9: need = 4; break;
             default: return;   // unknown kind: the rest of the frame cannot be parsed
         }
         if (o + need > n) return;
         switch (e.kind) {
-            case 1: case 2: e.a = u16(o); break;
+            case 1: case 2: e.a = u16(o); e.b = d[o + 2]; break;
             case 3: case 6: e.a = i16(o); e.b = i16(o + 2); break;
             case 4: e.a = u16(o); e.b = u16(o + 2); break;
             case 5: e.a = d[o]; e.b = d[o + 1]; break;
-            case 7: e.a = d[o]; e.b = u16(o + 1); break;
+            case 7:
+                e.a = d[o]; e.b = u16(o + 1);
+                for (int k = 0; k < 6; ++k) e.axes[k] = int16_t(i16(o + 3 + 2 * size_t(k)));
+                break;
+            case 9: e.a = int32_t(uint32_t(u16(o)) | (uint32_t(u16(o + 2)) << 16)); break;
             case 8: e.a = d[o]; e.b = d[o + 1]; e.c = (u16(o + 2) << 16) | u16(o + 4); break;
         }
         cfg.on_input(cfg.user, &e);
@@ -458,10 +512,12 @@ void bhs_node::StartViewer (const std::shared_ptr<Viewer>& v) {
     std::weak_ptr<Viewer> wv = v;
 
     v->pc->onStateChange([wv](rtc::PeerConnection::State s) {
-        if (s == rtc::PeerConnection::State::Disconnected || s == rtc::PeerConnection::State::Failed ||
-            s == rtc::PeerConnection::State::Closed) {
-            if (auto v2 = wv.lock()) v2->closed = true;
-        }
+        auto v2 = wv.lock();
+        if (!v2) return;
+        // "Disconnected" can heal by itself (ICE keeps trying); Refresh gives it a few seconds.
+        if (s == rtc::PeerConnection::State::Disconnected) v2->disconnectedAt = SteadyMs();
+        else if (s == rtc::PeerConnection::State::Connected) v2->disconnectedAt = 0;
+        else if (s == rtc::PeerConnection::State::Failed || s == rtc::PeerConnection::State::Closed) v2->lost = true;
     });
     v->pc->onLocalDescription([this, wv](rtc::Description d) {
         if (auto v2 = wv.lock()) Send(v2->ws, { { "t", "offer" }, { "sdp", std::string(d) } });
@@ -473,7 +529,9 @@ void bhs_node::StartViewer (const std::shared_ptr<Viewer>& v) {
     const uint32_t ssrc = 42;
     rtc::Description::Video video("video", rtc::Description::Direction::SendOnly);
     video.addH264Codec(96, "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e028");
-    video.addSSRC(ssrc, "bhs");
+    // Separate streams on purpose: lip sync would hold every video frame back to the audio's
+    // jitter buffer, and for a game the picture answering the controls first matters more.
+    video.addSSRC(ssrc, "bhs", "bhs-video", "video");
     v->track = v->pc->addTrack(video);
     auto rtpCfg = std::make_shared<rtc::RtpPacketizationConfig>(ssrc, "bhs", 96, rtc::H264RtpPacketizer::ClockRate);
     auto packetizer = std::make_shared<rtc::H264RtpPacketizer>(rtc::NalUnit::Separator::StartSequence, rtpCfg);
@@ -486,6 +544,18 @@ void bhs_node::StartViewer (const std::shared_ptr<Viewer>& v) {
     v->track->onOpen([wv] {
         if (auto v2 = wv.lock()) v2->wantKey = true;
     });
+
+    // Same CNAME as the video, so the browser puts both in one stream and lip-syncs them off the
+    // sender reports.
+    const uint32_t audioSsrc = 43;
+    rtc::Description::Audio audio("audio", rtc::Description::Direction::SendOnly);
+    audio.addOpusCodec(111);
+    audio.addSSRC(audioSsrc, "bhs", "bhs-audio", "audio");
+    v->audioTrack = v->pc->addTrack(audio);
+    auto audioCfg = std::make_shared<rtc::RtpPacketizationConfig>(audioSsrc, "bhs", 111, rtc::OpusRtpPacketizer::DefaultClockRate);
+    auto audioPacketizer = std::make_shared<rtc::OpusRtpPacketizer>(audioCfg);
+    audioPacketizer->addToChain(std::make_shared<rtc::RtcpSrReporter>(audioCfg));
+    v->audioTrack->setMediaHandler(audioPacketizer);
 
     rtc::DataChannelInit init;
     init.reliability.unordered = true;
@@ -518,21 +588,40 @@ void bhs_node::OnSignal (const std::shared_ptr<rtc::WebSocket>& ws, const std::s
             ws->close();
             return;
         }
-        std::scoped_lock lock(mu);
-        if (viewer && !viewer->closed) {
-            SendError(ws, "capacity_full", "this node serves one viewer");
-            ws->close();
-            return;
+        // Resume: the same viewer back with its token gets its seat (same id) and a new token.
+        // Otherwise one viewer per node until multi-viewer exists: the newest hello takes over.
+        const std::string token = m.value("resume", std::string());
+        std::shared_ptr<Viewer> old;
+        bool resumed = false;
+        {
+            std::scoped_lock lock(mu);
+            old = std::move(viewer);
+            viewer.reset();
+            resumed = old && !token.empty() && token == old->token;
         }
+        if (old && !resumed) {
+            if (!old->lost && !old->suspended && old->ws != ws) SendError(old->ws, "replaced", "another viewer connected to this node");
+            CloseConnection(old, ws);
+            Say("viewer %u replaced", old->id);
+            if (cfg.on_viewer) cfg.on_viewer(cfg.user, old->id, BHS_VIEWER_LEFT);
+        } else if (resumed) {
+            CloseConnection(old, ws);   // an old connection not yet seen dying (a refresh is faster)
+        }
+        if (!token.empty() && !resumed) Say("resume token not valid (expired or replaced): new viewer");
         auto nv = std::make_shared<Viewer>();
         nv->ws = ws;
-        nv->id = nextViewer++;
-        viewer = nv;
+        nv->id = resumed ? old->id : nextViewer++;
+        nv->token = NewToken();
+        {
+            std::scoped_lock lock(mu);
+            viewer = nv;
+        }
         Send(ws, { { "t", "welcome" }, { "viewer", nv->id }, { "session", "node-1" }, { "ice_servers", json::array() },
-                   { "state", "ready" }, { "limits", json::object() } });
-        Say("viewer %u connected (%s)", nv->id, m.value("scenario", "").c_str());
+                   { "state", "ready" }, { "limits", json::object() },
+                   { "resume_token", nv->token }, { "grace_s", graceSeconds }, { "resumed", resumed } });
+        Say("viewer %u %s (%s)", nv->id, resumed ? "resumed" : "connected", m.value("scenario", "").c_str());
         StartViewer(nv);
-        if (cfg.on_viewer) cfg.on_viewer(cfg.user, nv->id, 1);
+        if (cfg.on_viewer) cfg.on_viewer(cfg.user, nv->id, resumed ? BHS_VIEWER_RESUMED : BHS_VIEWER_JOINED);
     } else if (!v) {
         SendError(ws, "bad_request", "send hello first");
     } else if (t == "answer") {
@@ -540,31 +629,50 @@ void bhs_node::OnSignal (const std::shared_ptr<rtc::WebSocket>& ws, const std::s
     } else if (t == "candidate") {
         v->pc->addRemoteCandidate(rtc::Candidate(m.value("candidate", ""), m.value("mid", "")));
     } else if (t == "bye") {
-        v->closed = true;
+        v->leaving = true;   // meant it: no grace period
     }
 }
 
-// Retire a viewer whose connection ended; keeps hasViewer in step.
+// Viewer lifecycle, polled from the host's frame: a lost connection suspends the viewer (seat kept
+// for graceSeconds), an expired grace or a bye retires it. Keeps hasViewer in step.
 void bhs_node::Refresh () {
-    std::shared_ptr<Viewer> gone;
+    std::shared_ptr<Viewer> gone, suspend;
+    const char* why = "";
     {
         std::scoped_lock lock(mu);
-        if (viewer && viewer->closed) {
-            gone = viewer;
-            viewer.reset();
+        if (viewer) {
+            const int64_t dc = viewer->disconnectedAt.load();
+            if (dc != 0 && SteadyMs() - dc > 5000) viewer->lost = true;   // ICE did not heal
+            if (viewer->leaving) {
+                gone = viewer;
+                why = "said bye";
+            } else if (viewer->lost && !viewer->suspended) {
+                viewer->suspended = true;
+                viewer->lostAt = Clock::now();
+                suspend = viewer;
+            } else if (viewer->suspended && Clock::now() - viewer->lostAt > std::chrono::seconds(graceSeconds)) {
+                gone = viewer;
+                why = "did not come back";
+            }
+            if (gone) viewer.reset();
         }
-        hasViewer = viewer && viewer->track && viewer->track->isOpen();
+        hasViewer = viewer && !viewer->suspended && viewer->track && viewer->track->isOpen();
+    }
+    if (suspend) {
+        Say("viewer %u lost its connection - seat kept %u s for a resume", suspend->id, graceSeconds);
+        CloseConnection(suspend);
+        if (cfg.on_viewer) cfg.on_viewer(cfg.user, suspend->id, BHS_VIEWER_SUSPENDED);
     }
     if (gone) {
-        Say("viewer %u gone", gone->id);
-        if (gone->pc) gone->pc->close();
-        if (cfg.on_viewer) cfg.on_viewer(cfg.user, gone->id, 0);
+        Say("viewer %u left (%s)", gone->id, why);
+        CloseConnection(gone);
+        if (cfg.on_viewer) cfg.on_viewer(cfg.user, gone->id, BHS_VIEWER_LEFT);
     }
 }
 
 extern "C" {
 
-BHS_API const char* bhs_version (void) { return "0.1 draft (protocol 1)"; }
+BHS_API const char* bhs_version (void) { return "0.3 draft (protocol 1, audio, resume)"; }
 
 BHS_API bhs_node* bhs_node_start (const bhs_config* config, char* error, size_t errorSize) {
     std::string err;
@@ -578,6 +686,7 @@ BHS_API bhs_node* bhs_node_start (const bhs_config* config, char* error, size_t 
     if (node->cfg.port == 0) node->cfg.port = 9000;
     if (node->cfg.fps == 0) node->cfg.fps = 60;
     if (node->cfg.kbps == 0) node->cfg.kbps = 6000;
+    node->graceSeconds = node->cfg.grace_seconds > 0 ? node->cfg.grace_seconds : 30;
     node->cfg.width &= ~1u;
     node->cfg.height &= ~1u;
     if (node->cfg.width == 0 || node->cfg.height == 0) return fail("bad size");
@@ -603,6 +712,12 @@ BHS_API bhs_node* bhs_node_start (const bhs_config* config, char* error, size_t 
         if (!Check(node->gpu.device->CreateTexture2D(&td, nullptr, &node->nv12[i]), "CreateTexture2D(NV12)", err)) return fail(err);
     }
 
+    int opusErr = 0;
+    node->opus = opus_encoder_create(bhs_node::kAudioRate, 2, OPUS_APPLICATION_AUDIO, &opusErr);
+    if (node->opus == nullptr) return fail(std::string("opus_encoder_create: ") + opus_strerror(opusErr));
+    opus_encoder_ctl(node->opus, OPUS_SET_BITRATE(node->cfg.audio_kbps > 0 ? int(node->cfg.audio_kbps) * 1000 : 128000));
+    opus_encoder_ctl(node->opus, OPUS_SET_COMPLEXITY(5));
+
     bhs_node* raw = node.get();
     rtc::WebSocketServer::Configuration wsc;
     wsc.port = node->cfg.port;
@@ -625,7 +740,7 @@ BHS_API bhs_node* bhs_node_start (const bhs_config* config, char* error, size_t 
         ws->onClosed([raw, w] {
             std::scoped_lock lock(raw->mu);
             if (auto s = w.lock()) {
-                if (raw->viewer && raw->viewer->ws == s) raw->viewer->closed = true;
+                if (raw->viewer && raw->viewer->ws == s) raw->viewer->lost = true;
                 raw->sockets.erase(std::remove(raw->sockets.begin(), raw->sockets.end(), s), raw->sockets.end());
             }
         });
@@ -640,10 +755,35 @@ BHS_API void bhs_node_stop (bhs_node* node) {
     if (node == nullptr) return;
     node->server.reset();
     {
+        std::scoped_lock lock(node->audioMu);
+        if (node->opus) opus_encoder_destroy(node->opus);
+        node->opus = nullptr;
+    }
+    // Take everything out under the lock, then close OUTSIDE it: closing fires callbacks that lock
+    // `mu` themselves (on this thread: "resource deadlock would occur", then a crash). Callbacks are
+    // dropped first because they hold a raw pointer to the node, which is deleted below.
+    std::shared_ptr<Viewer> v;
+    std::vector<std::shared_ptr<rtc::WebSocket>> sockets;
+    {
         std::scoped_lock lock(node->mu);
-        if (node->viewer && node->viewer->pc) node->viewer->pc->close();
+        v = std::move(node->viewer);
         node->viewer.reset();
-        node->sockets.clear();
+        sockets.swap(node->sockets);
+    }
+    if (v) {
+        for (auto* ch : { v->inputCh.get(), v->controlCh.get() }) {
+            if (ch) ch->resetCallbacks();
+        }
+        if (v->track) v->track->resetCallbacks();
+        if (v->audioTrack) v->audioTrack->resetCallbacks();
+        if (v->pc) {
+            v->pc->resetCallbacks();
+            v->pc->close();
+        }
+    }
+    for (auto& s : sockets) {
+        s->resetCallbacks();
+        s->close();
     }
     delete node;
     MFShutdown();
@@ -653,6 +793,45 @@ BHS_API int bhs_node_has_viewer (const bhs_node* node) {
     if (node == nullptr) return 0;
     const_cast<bhs_node*>(node)->Refresh();
     return node->hasViewer ? 1 : 0;
+}
+
+BHS_API int bhs_node_submit_audio (bhs_node* node, const float* pcm, uint32_t frames) {
+    if (node == nullptr || (pcm == nullptr && frames > 0)) return -1;
+    std::shared_ptr<rtc::Track> track;
+    {
+        std::scoped_lock lock(node->mu);
+        if (node->viewer && !node->viewer->lost && !node->viewer->suspended) track = node->viewer->audioTrack;
+    }
+    std::scoped_lock lock(node->audioMu);
+    if (node->opus == nullptr) return -1;
+    if (!track || !track->isOpen()) {
+        // Nobody listening: drop it, but keep the clock running so the next viewer's timestamps
+        // stay monotonic.
+        node->audioPending.clear();
+        node->audioSamples += frames;
+        return 0;
+    }
+    node->audioPending.insert(node->audioPending.end(), pcm, pcm + size_t(frames) * 2);
+    const size_t frameFloats = size_t(bhs_node::kAudioFrame) * 2;
+    size_t used = 0;
+    int sent = 0;
+    while (node->audioPending.size() - used >= frameFloats) {
+        const opus_int32 bytes = opus_encode_float(node->opus, node->audioPending.data() + used, bhs_node::kAudioFrame,
+                                                   node->opusPacket.data(), opus_int32(node->opusPacket.size()));
+        used += frameFloats;
+        if (bytes < 0) {
+            Say("opus_encode_float: %s", opus_strerror(bytes));
+            continue;
+        }
+        const double t = double(node->audioSamples) / bhs_node::kAudioRate;
+        node->audioSamples += bhs_node::kAudioFrame;
+        if (bytes <= 2) continue;   // DTX: nothing worth sending
+        track->sendFrame(reinterpret_cast<const std::byte*>(node->opusPacket.data()), size_t(bytes),
+                         rtc::FrameInfo(std::chrono::duration<double>(t)));
+        ++sent;
+    }
+    node->audioPending.erase(node->audioPending.begin(), node->audioPending.begin() + std::ptrdiff_t(used));
+    return sent > 0 ? 1 : 0;
 }
 
 BHS_API int bhs_node_submit_shared (bhs_node* node, void* handle, uint32_t width, uint32_t height) {
@@ -694,7 +873,9 @@ BHS_API int bhs_node_submit_shared (bhs_node* node, void* handle, uint32_t width
     const auto t0 = Clock::now();
     ID3D11Texture2D* dst = node->nv12[node->frame % bhs_node::kRing].Get();
     if (v->wantKey.exchange(false)) node->enc.ForceKeyFrame();
-    const LONGLONG pts = LONGLONG(node->frame) * (10000000LL / node->cfg.fps);
+    // Real time, not frame x 1/fps: a game running below the configured rate made video time run
+    // slower than the audio's sample clock, and the receiver's playout stalled and caught up.
+    const LONGLONG pts = LONGLONG(std::chrono::duration_cast<std::chrono::microseconds>(now - node->startTime).count() * 10);
     if (!node->conv.Convert(tex.Get(), dst, err) || !node->enc.Submit(dst, pts, err)) {
         Say("%s", err.c_str());
         return -1;

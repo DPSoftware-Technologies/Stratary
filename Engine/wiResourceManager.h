@@ -81,6 +81,32 @@ namespace wi
 			STREAMING = 1 << 5, // use streaming if possible
 		};
 
+		// SIMTARY: shared texture cache. Several engine processes on one GPU (BHS streaming sessions)
+		//	share the textures they decode from the same image bytes instead of each holding a copy.
+		//	The provider talks to whatever owns the shared handles; the resource manager only asks it.
+		//	Covers block-compressed image imports (png/jpg/tga/... with IMPORT_BLOCK_COMPRESSED, which
+		//	material textures use by default): read-only after the GPU compressed them, and with no
+		//	render-target compression state to disagree about between processes.
+		struct SharedTextureKey
+		{
+			uint64_t a = 0, b = 0;   // content hash of the file bytes + import flags
+			constexpr bool IsValid() const { return (a | b) != 0; }
+		};
+		class SharedTextureProvider
+		{
+		public:
+			virtual ~SharedTextureProvider() = default;
+			// Thread-safe (loading jobs). True with `texture` opened when another process built it.
+			virtual bool Open(const SharedTextureKey& key, wi::graphics::Texture* texture) = 0;
+			// `texture` was created with ResourceMiscFlag::SHARED and its GPU work (block
+			//	compression) is queued now. The provider offers it once that work is certainly done.
+			virtual void Publish(const SharedTextureKey& key, const wi::graphics::Texture& texture) = 0;
+			// The resource that used `key` was destroyed.
+			virtual void Release(const SharedTextureKey& key) = 0;
+		};
+		// nullptr = off (the default). Set before resources load; the provider must outlive them.
+		void SetSharedTextureProvider(SharedTextureProvider* provider);
+
 		// Load a resource
 		//	name : file name of resource
 		//	flags : specify flags that modify behaviour (optional)

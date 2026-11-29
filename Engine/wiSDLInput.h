@@ -43,5 +43,9 @@ namespace wi::input::sdlinput
 #ifdef SDL2
 	// Call this within the main.cpp program loop for the engine to be able handle the input
 	void ProcessEvent(const SDL_Event &event);
+
+	// SIMTARY: the engine button an SDL scancode + keycode stand for (what a key event
+	//	sets), or -1. For input that does not come from SDL's own devices (BHS streaming).
+	int ButtonFromScancode(int scancode, int keycode);
 #endif
 }

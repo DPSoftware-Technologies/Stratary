@@ -4,6 +4,7 @@
 #include "wiRenderer.h"
 #include "wiRenderPath3D.h"
 #include "wiHelper.h"
+#include "wiGraphicsMemoryStats.h"
 #include "wiCanvas.h"
 #include "wiVersion.h"
 #include "render/GraphicsAPI.h"
@@ -179,6 +180,45 @@ bool DetroitRenderer::VideoMemory (uint64_t& used, uint64_t& budget) const {
     used = m.usage;
     budget = m.budget;
     return true;
+}
+
+bool DetroitRenderer::VideoMemoryDetail (VideoMemoryReport& report, size_t top, const std::string& only) const {
+    namespace ms = wi::graphics::memstats;
+    wi::graphics::GraphicsDevice* device = wi::graphics::GetDevice();
+    if (device == nullptr) return false;
+    const wi::graphics::GraphicsDevice::MemoryUsage m = device->GetMemoryUsage();
+    report.used = m.usage;
+    report.budget = m.budget;
+    report.cap = ms::GetBudgetCap();
+    report.driverBudget = ms::GetDriverBudget();   // recorded by the GetMemoryUsage call above
+
+    ms::Category filter = ms::Category::Count;
+    for (size_t i = 0; i < size_t(ms::Category::Count); ++i) {
+        if (!only.empty() && only == ms::CategoryName(ms::Category(i))) filter = ms::Category(i);
+    }
+    const ms::Snapshot snap = ms::GetSnapshot(top, filter);
+    report.tracked = snap.total_tracked;
+    report.categories.clear();
+    for (size_t i = 0; i < size_t(ms::Category::Count); ++i) {
+        report.categories.push_back({ ms::CategoryName(ms::Category(i)), snap.bytes[i], snap.counts[i] });
+    }
+    report.largest.clear();
+    for (const ms::Entry& e : snap.largest) {
+        VideoMemoryReport::Item item;
+        item.name = e.name;
+        item.category = ms::CategoryName(e.category);
+        item.format = e.format == wi::graphics::Format::UNKNOWN ? "" : wi::graphics::GetFormatString(e.format);
+        item.bytes = e.bytes;
+        item.width = e.width;
+        item.height = e.height;
+        item.mips = e.mips;
+        report.largest.push_back(std::move(item));
+    }
+    return true;
+}
+
+void DetroitRenderer::SetVideoMemoryCap (uint64_t bytes) {
+    wi::graphics::memstats::SetBudgetCap(bytes);
 }
 
 } // namespace st::render::detroit

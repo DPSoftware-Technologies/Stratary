@@ -58,6 +58,7 @@
 #include "io/Nbt.h"
 #include "imtemplatepreview.h"
 #include "imuieditor.h"
+#include "imscenario.h"
 
 #include <memory>
 #include <unordered_set>
@@ -342,6 +343,14 @@ private:
     bool showResources_      = true;
     bool showTerrain_        = true;
     bool showPools_          = false;
+    // The timeline (scenario editor), docked along the bottom beside Resources.
+    ScenarioPanel scenarioPanel_;
+    bool showScenario_       = true;
+    // File > Open GR Scene: the dialog thread parks the path, Draw opens it.
+    void RequestOpenGr3ds();
+    bool gr3dsOpenDialog_    = false;
+    std::mutex gr3dsOpenMutex_;
+    std::string gr3dsOpenPath_;
 
     // Create / sculpt / paint terrain (Framework/devui/imterrain.h). Also hooked into the
     // Editor Viewport, which is where its brushes are used.

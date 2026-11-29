@@ -31,6 +31,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace wi::scene { struct MaterialComponent; struct CameraComponent; }
 
@@ -232,6 +233,29 @@ public:
     virtual int PipelinesCompiling () const = 0;
     virtual std::string AdapterName () const = 0;
     virtual bool VideoMemory (uint64_t& used, uint64_t& budget) const = 0;
+
+    // Where the video memory goes, per category (textures, render targets, geometry...) plus
+    //	the largest resources. `top`: how many resources to list; `only`: restrict that list to
+    //	one category name ("" = all). False when the renderer cannot tell.
+    struct VideoMemoryReport {
+        uint64_t used = 0;          // what the driver says this process uses
+        uint64_t budget = 0;        // budget after the cap
+        uint64_t driverBudget = 0;  // what the driver offers
+        uint64_t cap = 0;           // SetVideoMemoryCap, 0 = none
+        uint64_t tracked = 0;       // sum of the categories, staging left out
+        struct Category { std::string name; uint64_t bytes = 0; uint32_t count = 0; };
+        std::vector<Category> categories;
+        struct Item {
+            std::string name, category, format;
+            uint64_t bytes = 0;
+            uint32_t width = 0, height = 0, mips = 0;
+        };
+        std::vector<Item> largest;
+    };
+    virtual bool VideoMemoryDetail (VideoMemoryReport&, size_t /*top*/, const std::string& /*only*/) const { return false; }
+    // Pretend the GPU has only `bytes` of video memory (0 = what it really has). Texture
+    //	streaming starts dropping mips against this budget. `--vram-budget=<MB>` at launch.
+    virtual void SetVideoMemoryCap (uint64_t /*bytes*/) {}
 };
 
 // The active renderer. Get() is only valid after the app has installed one (st::App does

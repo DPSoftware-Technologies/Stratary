@@ -958,6 +958,13 @@ if (SIMTARY_BUILD_TESTS)
     set_target_properties(nbt_test PROPERTIES FOLDER "Simtary/Tests")
     add_test(NAME nbt_test COMMAND nbt_test)
 
+    # The pure Scenario model (timeline tracks, keys, eases, NBT) - no engine.
+    add_executable(scenario_test tests/scenario_test.cpp Framework/scenario/Scenario.cpp Framework/io/Nbt.cpp)
+    target_include_directories(scenario_test PRIVATE Framework)
+    target_link_libraries(scenario_test PRIVATE Simtary::AppFlags)
+    set_target_properties(scenario_test PROPERTIES FOLDER "Simtary/Tests")
+    add_test(NAME scenario_test COMMAND scenario_test)
+
     # Round-trips the asset package formats in memory: pack -> read back -> verify, and
     # .wiscene split -> merge -> byte-identical. No engine, no files beyond a temp dir.
     add_executable(asset_pack_test

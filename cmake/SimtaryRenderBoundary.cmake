@@ -28,10 +28,13 @@ set(SIMTARY_DETROIT_ONLY
     # Backend selection and device creation (DirectX 12 / Vulkan).
     "render/GraphicsAPI\\..*"
     # Bound to the D3D12 device: OpenXR session, hardware video encode.
-    "xr/XRSystem\\..*" "stream/StreamHost\\..*"
+    "xr/XRSystem\\..*" "stream/StreamHost\\..*" "stream/SharedTextureCache\\..*"
     # The editor's own 3D views (each a RenderPath3D), template previews, terrain brush
     # picking in the editor view, and the Detroit graphics options panel.
     "devui/imeditor\\..*" "devui/imtemplatepreview\\..*" "devui/imterrain\\.cpp" "devui/imgraphicsettings\\..*"
+    # The dev build's live view for an outside tool (Garuda Redact): its own RenderPath3D like the
+    # editor's Camera Views, plus a GPU readback ring. Refuses to open on another backend.
+    "dev/LiveLink\\.cpp"
 )
 
 set(_forbidden

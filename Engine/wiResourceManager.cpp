@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <mutex>
+#include <cstring>
+#include <atomic>
 #include <unordered_map>
 
 using namespace wi::graphics;
@@ -40,6 +42,41 @@ namespace wi
 	//static constexpr size_t streaming_texture_min_size = 4096; // 4KB is the minimum texture memory alignment
 	static constexpr size_t streaming_texture_min_size = 64 * 1024; // 64KB is the usual texture memory alignment, this allows higher base tex size than 4KB
 
+	// SIMTARY: shared texture cache (SetSharedTextureProvider).
+	static std::atomic<resourcemanager::SharedTextureProvider*> shared_provider{ nullptr };
+
+	// Two independent 64-bit hashes of the file bytes: the key names CONTENT, so the same image under
+	// another name, or shipped by another game, is the same texture. A collision would show one
+	// image in place of another, so 128 bits rather than 64.
+	static resourcemanager::SharedTextureKey MakeSharedTextureKey(const uint8_t* data, size_t size, resourcemanager::Flags flags)
+	{
+		uint64_t a = 0xcbf29ce484222325ull;
+		for (size_t i = 0; i < size; ++i)
+		{
+			a ^= data[i];
+			a *= 0x100000001b3ull;
+		}
+		uint64_t b = 0x9E3779B97F4A7C15ull ^ size;
+		size_t i = 0;
+		for (; i + 8 <= size; i += 8)
+		{
+			uint64_t w;
+			std::memcpy(&w, data + i, 8);
+			w *= 0x87C37B91114253D5ull; w = (w << 31) | (w >> 33); w *= 0x4CF5AD432745937Full;
+			b ^= w; b = ((b << 27) | (b >> 37)) * 5 + 0x52DCE729;
+		}
+		for (; i < size; ++i)
+			b = (b ^ data[i]) * 0x100000001b3ull;
+		// What else decides the texture's bytes: the import flags that change the format, and the
+		// layout of TextureDesc travelling with it (a different engine build must not match).
+		const uint64_t salt = uint64_t(flags & (resourcemanager::Flags::IMPORT_BLOCK_COMPRESSED | resourcemanager::Flags::IMPORT_NORMALMAP)) ^ (uint64_t(sizeof(wi::graphics::TextureDesc)) << 32);
+		b ^= salt * 0x9E3779B97F4A7C15ull;
+		resourcemanager::SharedTextureKey k;
+		k.a = a ? a : 1;
+		k.b = b;
+		return k;
+	}
+
 	struct ResourceInternal
 	{
 		resourcemanager::Flags flags = resourcemanager::Flags::NONE;
@@ -62,6 +99,10 @@ namespace wi
 		size_t container_fileoffset = 0;
 		uint64_t timestamp = 0;
 
+		// SIMTARY: set when the texture came from / went to the shared texture cache.
+		resourcemanager::SharedTextureKey shared_key;
+		~ResourceInternal();
+
 		// Streaming parameters:
 		StreamingTexture streaming_texture;
 		std::atomic<uint32_t> streaming_resolution{ 0 };
@@ -72,6 +113,18 @@ namespace wi
 		wi::graphics::Texture texture_feedback;
 		wi::graphics::Texture texture_residency;
 	};
+	ResourceInternal::~ResourceInternal()
+	{
+		if (shared_key.IsValid())
+		{
+			if (resourcemanager::SharedTextureProvider* provider = shared_provider.load())
+				provider->Release(shared_key);
+		}
+	}
+	void resourcemanager::SetSharedTextureProvider(resourcemanager::SharedTextureProvider* provider)
+	{
+		shared_provider.store(provider);
+	}
 
 	const wi::vector<uint8_t>& Resource::GetFileData() const
 	{
@@ -670,6 +723,21 @@ namespace wi
 						stbi_image_free(data);
 					}
 				}
+				else if (SharedTextureProvider* provider = (has_flag(flags, Flags::IMPORT_BLOCK_COMPRESSED) &&
+					!has_flag(flags, Flags::IMPORT_COLORGRADINGLUT) && device->CheckCapability(GraphicsDeviceCapability::TEXTURE_COMPRESSION_BC))
+					? shared_provider.load() : nullptr;
+					provider != nullptr && (resource->shared_key = MakeSharedTextureKey(filedata, filesize, flags), provider->Open(resource->shared_key, &resource->texture)))
+				{
+					// SIMTARY: another process on this GPU already decoded and compressed these bytes.
+					flags &= ~Flags::STREAMING;
+					device->SetName(&resource->texture, name.c_str());
+					const Format srgb_format = GetFormatSRGB(resource->texture.desc.format);
+					if (srgb_format != Format::UNKNOWN && srgb_format != resource->texture.desc.format)
+					{
+						resource->srgb_subresource = device->CreateSubresource(&resource->texture, SubresourceType::SRV, 0, -1, 0, -1, &srgb_format);
+					}
+					success = true;
+				}
 				else
 				{
 					// png, tga, jpg, etc. loader:
@@ -876,6 +944,10 @@ namespace wi
 								}
 
 								desc.bind_flags = BindFlag::SHADER_RESOURCE;
+								// SIMTARY: offered to the shared texture cache (ResourceInternal::shared_key is
+								//	set only when a provider was asked, above).
+								const bool share = resource->shared_key.IsValid() && shared_provider.load() != nullptr;
+								if (share) desc.misc_flags |= ResourceMiscFlag::SHARED;
 
 								const uint32_t block_size = GetFormatBlockSize(desc.format);
 								desc.width = align(desc.width, block_size);
@@ -899,6 +971,14 @@ namespace wi
 								}
 
 								wi::renderer::AddDeferredBlockCompression(uncompressed_src, resource->texture);
+								if (share && success && resource->texture.shared_handle != nullptr)
+								{
+									shared_provider.load()->Publish(resource->shared_key, resource->texture);
+								}
+								else if (share)
+								{
+									resource->shared_key = {};   // not shared after all: nothing to release
+								}
 							}
 						}
 					}

@@ -1749,6 +1749,7 @@ namespace wi::terrain
 				tile_pool_desc.misc_flags = ResourceMiscFlag::SPARSE_TILE_POOL_TEXTURE_NON_RT_DS;
 				bool success = device->CreateBuffer(&tile_pool_desc, nullptr, &atlas.tile_pool);
 				assert(success);
+				device->SetName(&atlas.tile_pool, "VirtualTextureAtlas::tile_pool"); // SIMTARY: memory report
 #endif // NOSPARSE
 
 				atlas.physical_tile_count_x = uint8_t(physical_width / SVT_TILE_SIZE_PADDED);

@@ -74,6 +74,8 @@ public:
     int PipelinesCompiling () const override;
     std::string AdapterName () const override;
     bool VideoMemory (uint64_t& used, uint64_t& budget) const override;
+    bool VideoMemoryDetail (VideoMemoryReport& report, size_t top, const std::string& only) const override;
+    void SetVideoMemoryCap (uint64_t bytes) override;
     void Update (float dt) override;
     void LoadSettings () override;
     void SaveSettings () override;

@@ -13,6 +13,7 @@
 #ifdef Simtary_BUILD_VULKAN
 #include "wiVersion.h"
 #include "wiTimer.h"
+#include "wiGraphicsMemoryStats.h" // SIMTARY
 #include "wiArguments.h"
 #include "wiUnorderedSet.h"
 
@@ -732,6 +733,7 @@ namespace vulkan_internal
 
 		~Buffer_Vulkan()
 		{
+			wi::graphics::memstats::Untrack(this); // SIMTARY
 			if (allocationhandler == nullptr)
 				return;
 			allocationhandler->destroylocker.lock();
@@ -835,6 +837,7 @@ namespace vulkan_internal
 
 		~Texture_Vulkan()
 		{
+			wi::graphics::memstats::Untrack(this); // SIMTARY
 			if (allocationhandler == nullptr)
 				return;
 			allocationhandler->destroylocker.lock();
@@ -946,6 +949,7 @@ namespace vulkan_internal
 
 		~BVH_Vulkan()
 		{
+			wi::graphics::memstats::Untrack(this); // SIMTARY
 			if (allocationhandler == nullptr)
 				return;
 			allocationhandler->destroylocker.lock();
@@ -3947,6 +3951,14 @@ using namespace vulkan_internal;
 			}
 		}
 
+		// SIMTARY: per-category VRAM accounting (aliases and sparse resources own no allocation)
+		if (res == VK_SUCCESS && internal_state->allocation != nullptr)
+		{
+			VmaAllocationInfo info = {};
+			vmaGetAllocationInfo(allocationhandler->allocator, internal_state->allocation, &info);
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Classify(*desc), info.size);
+		}
+
 		return res == VK_SUCCESS;
 	}
 	bool GraphicsDevice_Vulkan::CreateTexture(const TextureDesc* desc, const SubresourceData* initial_data, Texture* texture, const GPUResource* alias, uint64_t alias_offset) const
@@ -4526,6 +4538,14 @@ using namespace vulkan_internal;
 			view_desc.pNext = &viewUsageInfo;
 
 			res = vulkan_check(vkCreateImageView(device, &view_desc, nullptr, &internal_state->video_decode_view));
+		}
+
+		// SIMTARY: per-category VRAM accounting
+		if (res >= VK_SUCCESS && internal_state->allocation != nullptr)
+		{
+			VmaAllocationInfo info = {};
+			vmaGetAllocationInfo(allocationhandler->allocator, internal_state->allocation, &info);
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Classify(texture->desc), info.size, &texture->desc);
 		}
 
 		return res >= VK_SUCCESS;
@@ -5611,6 +5631,12 @@ using namespace vulkan_internal;
 
 		bvh->size = bufferInfo.size;
 
+		// SIMTARY: per-category VRAM accounting
+		if (internal_state->allocation != nullptr)
+		{
+			wi::graphics::memstats::Track(internal_state.get(), wi::graphics::memstats::Category::AccelStructure, bufferInfo.size);
+		}
+
 		return res == VK_SUCCESS;
 	}
 	bool GraphicsDevice_Vulkan::CreateRaytracingPipelineState(const RaytracingPipelineStateDesc* desc, RaytracingPipelineState* rtpso) const
@@ -6584,6 +6610,8 @@ using namespace vulkan_internal;
 
 	void GraphicsDevice_Vulkan::SetName(GPUResource* pResource, const char* name) const
 	{
+		if (pResource != nullptr && pResource->IsValid())
+			wi::graphics::memstats::SetName(pResource->internal_state.get(), name); // SIMTARY
 		if (!debugUtils || pResource == nullptr || !pResource->IsValid())
 			return;
 

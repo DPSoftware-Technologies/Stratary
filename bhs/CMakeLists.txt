@@ -6,6 +6,7 @@
 # Dependencies live in Simtary/deps (git clones / prebuilt, not committed):
 #   libdatachannel  (MPL-2.0)    git clone --recurse-submodules https://github.com/paullouisageneau/libdatachannel
 #   openssl-msys    (Apache-2.0) OpenSSL 3.x DLLs from msys2 UCRT64 + import libs: tools/setup_openssl_msys.ps1
+#   opus            (BSD-3)      git clone --depth 1 --branch v1.5.2 https://github.com/xiph/opus  (audio track)
 cmake_minimum_required(VERSION 3.20)
 project(BlackhawkStreaming LANGUAGES C CXX)
 
@@ -20,6 +21,13 @@ if(WIN32)
     add_executable(bhs_encode_test tools/encode_test/main.cpp)
     target_compile_definitions(bhs_encode_test PRIVATE UNICODE _UNICODE)
     target_link_libraries(bhs_encode_test PRIVATE d3d11 dxgi d3dcompiler mfplat mfreadwrite mfuuid mf)
+
+    # Texture cache broker: engine processes on one GPU share decoded textures (include/bhs_texcache.h).
+    # Plain Win32, no GPU and no libdatachannel, so it builds even without the WebRTC dependencies.
+    add_executable(bhs_texcache tools/texcache/main.cpp)
+    target_include_directories(bhs_texcache PRIVATE include)
+    install(TARGETS bhs_texcache RUNTIME DESTINATION bin)
+    install(FILES include/bhs_texcache.h DESTINATION include)
 
     # Which D3D12 resources can D3D11 open through a shared handle (the engine hands frames over this way).
     add_executable(bhs_share_test tools/share_test/main.cpp)
@@ -36,11 +44,21 @@ if(WIN32)
         set(BUILD_SHARED_LIBS OFF)
         add_subdirectory("${BHS_DEPS}/libdatachannel" "${CMAKE_BINARY_DIR}/libdatachannel" EXCLUDE_FROM_ALL)
 
+        # Opus for the audio track (PROTOCOL.md 3: Opus 48 kHz stereo). Static, no DNN extras.
+        if(NOT EXISTS "${BHS_DEPS}/opus/CMakeLists.txt")
+            message(FATAL_ERROR "bhs: clone opus into ${BHS_DEPS}/opus (see the top of this file)")
+        endif()
+        set(OPUS_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+        set(OPUS_BUILD_TESTING OFF CACHE BOOL "" FORCE)
+        set(OPUS_INSTALL_PKG_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+        set(OPUS_INSTALL_CMAKE_CONFIG_MODULE OFF CACHE BOOL "" FORCE)
+        add_subdirectory("${BHS_DEPS}/opus" "${CMAKE_BINARY_DIR}/opus" EXCLUDE_FROM_ALL)
+
         add_library(bhs SHARED src/node.cpp)
         target_compile_definitions(bhs PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00 WINVER=0x0A00)
         target_include_directories(bhs PUBLIC include)
         target_include_directories(bhs PRIVATE "${BHS_DEPS}/libdatachannel/deps/json/include")
-        target_link_libraries(bhs PRIVATE LibDataChannel::LibDataChannelStatic
+        target_link_libraries(bhs PRIVATE LibDataChannel::LibDataChannelStatic Opus::opus
             d3d11 dxgi mfplat mfuuid mf strmiids ole32 oleaut32)
 
         add_executable(bhs_stream_test tools/stream_test/main.cpp)

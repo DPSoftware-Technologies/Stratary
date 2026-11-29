@@ -8,6 +8,7 @@
 
 #ifdef Simtary_BUILD_VULKAN
 #include "wiGraphicsDevice.h"
+#include "wiGraphicsMemoryStats.h" // SIMTARY
 #include "wiUnorderedMap.h"
 #include "wiVector.h"
 #include "wiSpinLock.h"
@@ -636,6 +637,7 @@ namespace wi::graphics
 					retval.usage += budgets[i].usage;
 				}
 			}
+			retval.budget = wi::graphics::memstats::ApplyBudgetCap(retval.budget); // SIMTARY: --vram-budget
 			return retval;
 		}
 

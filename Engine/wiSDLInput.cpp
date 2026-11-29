@@ -332,6 +332,10 @@ namespace wi::input::sdlinput
         events.clear();
     }
 
+    int ButtonFromScancode(int scancode, int keycode) {
+        return to_wicked((SDL_Scancode)scancode, (SDL_Keycode)keycode);
+    }
+
     int to_wicked(const SDL_Scancode &scan, const SDL_Keycode &sym) {
 
         // Scancode Conversion Segment
@@ -415,6 +419,10 @@ namespace wi::input::sdlinput
                 return wi::input::KEYBOARD_BUTTON_ALT;
             case SDL_SCANCODE_RALT:
                 return wi::input::KEYBOARD_BUTTON_ALTGR;
+            case SDL_SCANCODE_LGUI:   // SIMTARY
+                return wi::input::KEYBOARD_BUTTON_LCOMMAND;
+            case SDL_SCANCODE_RGUI:   // SIMTARY
+                return wi::input::KEYBOARD_BUTTON_RCOMMAND;
             default:
                 break;
         }
