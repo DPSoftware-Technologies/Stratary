@@ -30,4 +30,14 @@ bool ConsumeFreshLoad ();
 // scene already shown reloads it. False (error set) when the file is not a readable .gr3ds.
 bool OpenGr3dsScene (SceneManager& scenes, const std::string& path, std::string* error = nullptr);
 
+// a camera entity (CameraComponent) at `position` looking at `target` (+Z forward, +Y up) - for Camera Cuts and
+//	Garuda's Camera clips; it has an EntityGUID
+wi::ecs::Entity CreateLookAtCamera (wi::scene::Scene& scene, const std::string& name, const XMFLOAT3& position,
+                                    const XMFLOAT3& target, float fovDeg = 60.0f, float zNear = 0.1f, float zFar = 1000.0f);
+
+// A new scene asked for by Garuda Redact (a .gr3ds path that does not exist yet): call once a frame; it makes an
+//	empty scene (sun + sky), then a camera "Camera 1" and a scenario "Scenario" (10 s, Camera Cuts on Camera 1),
+//	and saves it to `path`. True while it is still working on it.
+bool CreateGr3dsStep (SceneManager& scenes, const std::string& path, std::string* status = nullptr);
+
 } // namespace st::scenario

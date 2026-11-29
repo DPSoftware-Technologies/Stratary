@@ -373,7 +373,11 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
     // exactly the stream's size - the render path then renders at the size that is encoded.
     const bool streamHidden = st::stream::StreamHost::Get().Requested() &&
                               !st::stream::StreamHost::Get().GetOptions().showWindow;
-    Uint32 windowFlags = ((streamHidden || desktopSplash) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    // --background: a picture source for an outside tool - hidden until it asks (bridge app.show)
+    const bool background = st::App::Background();
+    // (closing the only window must not quit a background env - see SDL_WINDOWEVENT_CLOSE below)
+    if (background) SDL_SetHint("SDL_QUIT_ON_LAST_WINDOW_CLOSE", "0");
+    Uint32 windowFlags = ((streamHidden || desktopSplash || background) ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
     if (st::stream::StreamHost::Get().Requested()) {
         windowFlags &= ~Uint32(SDL_WINDOW_ALLOW_HIGHDPI);   // 1 window pixel = 1 video pixel
         config.windowWidth = int(st::stream::StreamHost::Get().GetOptions().width);
@@ -545,7 +549,10 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
                 case SDL_WINDOWEVENT:
                     switch (event.window.event) {
                         case SDL_WINDOWEVENT_CLOSE:
-                            quit = true;
+                            // --background (an env Garuda Redact started): X hides it, the env keeps serving
+                            //	pictures; it quits when its starter closes it (app.quit) or goes (--parent-pid)
+                            if (st::App::Background()) application.ShowWindow(false);
+                            else quit = true;
                             break;
                         case SDL_WINDOWEVENT_RESIZED:
                             application.SetWindow(application.window);

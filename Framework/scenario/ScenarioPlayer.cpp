@@ -115,6 +115,7 @@ void ScenarioPlayer::Evaluate (Scene& scene) {
             continue;
         }
         if (tr.type == TrackType::Event) continue;
+        if (rec_.on && tr.recorded) continue;   // (being simulated again right now)
         const Entity e = Resolve(scene, tr.target);
         if (e == INVALID_ENTITY) continue;
         Remember(scene, e, tr.target, tr.type);
@@ -210,6 +211,33 @@ void ScenarioPlayer::StopPreview (Scene& scene) {
 void ScenarioPlayer::PreUpdate (Scene& scene, float realDt) {
     Scenario* sc = Active();
     if (sc == nullptr) {
+        if (rec_.on) RecordFinish(scene, false);
+        return;
+    }
+    if (waitEdit_) {
+        // Stop() puts the Play-mode snapshot back on a later frame: remembering "originals" before that would keep
+        //	the simulated end state as the scene's own
+        if (!PlayControl::Get().IsEditing()) return;
+        waitEdit_ = false;
+        originals_.clear();
+        guidCache_.clear();
+        dirty_ = true;
+    }
+    if (rec_.on) {
+        // the scenario's other tracks at the frame about to be simulated, then one physics step
+        PlayControl& pc = PlayControl::Get();
+        if (!pc.Stepping() && !rec_.stepAsked && !pc.IsEditing()) {
+            playing_ = false;
+            const double t = double(rec_.frame + 1) / rec_.fps;
+            if (t != time_) {
+                time_ = t;
+                dirty_ = true;
+            }
+            pc.stepDelta = float(1.0 / rec_.fps);
+            pc.Step(1);
+            rec_.stepAsked = true;
+        }
+        if (dirty_ || time_ != lastEvaluated_) Evaluate(scene);
         return;
     }
     if (playing_) {
@@ -254,6 +282,10 @@ void ScenarioPlayer::PreUpdate (Scene& scene, float realDt) {
 }
 
 void ScenarioPlayer::PostUpdate (Scene& scene) {
+    if (rec_.on) {
+        RecordCapture(scene);
+        return;
+    }
     if (Active() == nullptr || !driveCamera || cutCamera_ == INVALID_ENTITY) {
         if (CameraManager::Override() != INVALID_ENTITY && Active() == nullptr) {
             CameraManager::SetOverride(INVALID_ENTITY);
@@ -263,6 +295,136 @@ void ScenarioPlayer::PostUpdate (Scene& scene) {
     }
     CameraManager::SetOverride(cutCamera_);
     CameraManager::DriveFromEntity(scene, cutCamera_);
+}
+
+bool ScenarioPlayer::StartPhysicsRecording (Scene& scene, double seconds, double fps, std::string* error) {
+    auto fail = [&] (const std::string& e) {
+        if (error) *error = e;
+        recMessage_ = e;
+        return false;
+    };
+    if (rec_.on) return fail("already recording");
+    Scenario* sc = Active();
+    if (sc == nullptr) return fail("no active scenario");
+    PlayControl& pc = PlayControl::Get();
+    if (!pc.IsEditing()) return fail("stop Play mode first (recording starts from Edit mode and puts the scene back after)");
+    if (!(fps > 0.0)) fps = sc->fps;
+    if (!(seconds > 0.0)) seconds = sc->duration;
+    // hand-keyed bodies are left to their keys; earlier recordings are replaced
+    std::vector<std::string> keyed;
+    for (const Track& t : sc->tracks) {
+        if (t.type == TrackType::Transform && !t.recorded) keyed.push_back(t.target);
+    }
+    Rec r;
+    for (size_t i = 0; i < scene.rigidbodies.GetCount(); ++i) {
+        const Entity e = scene.rigidbodies.GetEntity(i);
+        const RigidBodyPhysicsComponent& rb = scene.rigidbodies[i];
+        if (rb.mass <= 0.0f || rb.IsKinematic() || !scene.transforms.Contains(e)) continue;
+        const std::string guid = wi::scene::EnsureEntityGUID(scene, e);   // (before Play: the snapshot keeps it)
+        if (std::find(keyed.begin(), keyed.end(), guid) != keyed.end()) continue;
+        const NameComponent* n = scene.names.GetComponent(e);
+        r.guids.push_back(guid);
+        r.labels.push_back(n != nullptr && !n->name.empty() ? n->name : "Entity " + std::to_string(e));
+    }
+    if (r.guids.empty()) return fail("no dynamic rigid body to record (give objects a Rigid Body with mass > 0)");
+    StopPreview(scene);
+    r.on = true;
+    r.fps = fps;
+    r.total = std::max(1, int(std::llround(seconds * fps)));
+    r.scenario = sc->name;
+    r.keys.resize(r.guids.size());
+    // the start picture (time 0)
+    time_ = 0.0;
+    playing_ = false;
+    Evaluate(scene);
+    for (size_t i = 0; i < r.guids.size(); ++i) {
+        Key k;
+        const Entity e = Resolve(scene, r.guids[i]);
+        if (e != wi::ecs::INVALID_ENTITY && CaptureKey(scene, e, TrackType::Transform, k)) {
+            k.time = 0.0;
+            r.keys[i].push_back(k);
+        }
+    }
+    originals_.clear();   // (Play mode's snapshot is what puts the scene back)
+    previewing_ = false;
+    rec_ = std::move(r);
+    recMessage_ = "recording";
+    // into Play mode (snapshot taken), paused; one step at a time from here. Play() first: a step simulates physics
+    //	only when the last play state was Playing (not PlayingNoPhysics, which a Scenario-time link uses)
+    pc.stepDelta = float(1.0 / fps);
+    pc.Play();
+    pc.Step(1);
+    rec_.stepAsked = true;
+    rec_.lastSceneFrame = 0;
+    return true;
+}
+
+void ScenarioPlayer::CancelPhysicsRecording () {
+    if (rec_.on) RecordFinish(wi::scene::GetScene(), false);
+}
+
+void ScenarioPlayer::RecordCapture (Scene& scene) {
+    PlayControl& pc = PlayControl::Get();
+    if (pc.IsEditing()) {
+        return;   // (the first step from Edit mode enters Play on the next frame)
+    }
+    const int64_t sf = int64_t(pc.SceneFrames());
+    if (sf == rec_.lastSceneFrame || pc.Stepping()) {
+        return;   // no new simulated frame yet
+    }
+    rec_.lastSceneFrame = sf;
+    rec_.stepAsked = false;
+    ++rec_.frame;
+    const double t = double(rec_.frame) / rec_.fps;
+    for (size_t i = 0; i < rec_.guids.size(); ++i) {
+        Key k;
+        const Entity e = Resolve(scene, rec_.guids[i]);
+        if (e != wi::ecs::INVALID_ENTITY && CaptureKey(scene, e, TrackType::Transform, k)) {
+            k.time = t;
+            rec_.keys[i].push_back(std::move(k));
+        }
+    }
+    if (rec_.frame >= rec_.total) {
+        RecordFinish(scene, true);
+    }
+}
+
+void ScenarioPlayer::RecordFinish (Scene& scene, bool keep) {
+    Rec r = std::move(rec_);
+    rec_ = Rec{};
+    originals_.clear();
+    previewing_ = false;
+    guidCache_.clear();   // (Play mode's restore renumbers entities)
+    PlayControl::Get().Stop();   // back to Edit mode: the scene as it was before the recording
+    waitEdit_ = true;
+    dirty_ = true;
+    if (!keep) {
+        recMessage_ = "recording cancelled";
+        return;
+    }
+    Scenario* sc = set_.Find(r.scenario);
+    if (sc == nullptr) {
+        recMessage_ = "the scenario went away while recording";
+        return;
+    }
+    sc->tracks.erase(std::remove_if(sc->tracks.begin(), sc->tracks.end(), [&] (const Track& t) {
+        return t.recorded && std::find(r.guids.begin(), r.guids.end(), t.target) != r.guids.end();
+    }), sc->tracks.end());
+    size_t made = 0;
+    for (size_t i = 0; i < r.guids.size(); ++i) {
+        if (r.keys[i].size() < 2) continue;
+        Track t;
+        t.type = TrackType::Transform;
+        t.target = r.guids[i];
+        t.label = r.labels[i];
+        t.recorded = true;
+        t.keys = std::move(r.keys[i]);
+        sc->tracks.push_back(std::move(t));
+        ++made;
+    }
+    sc->duration = std::max(sc->duration, double(r.total) / r.fps);
+    recMessage_ = "recorded " + std::to_string(made) + (made == 1 ? " body, " : " bodies, ") + std::to_string(r.total) + " frames";
+    time_ = 0.0;
 }
 
 bool ScenarioPlayer::CaptureKey (Scene& scene, Entity e, TrackType type, Key& out) {

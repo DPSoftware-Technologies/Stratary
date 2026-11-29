@@ -65,6 +65,9 @@ private:
     double dragAnchor_ = 0.0;       // time under the mouse when the drag started
     std::vector<double> dragStart_; // selected items' times at drag start
     bool scrubbing_ = false;
+    bool remotePlaying_ = false;
+    bool recordOpen_ = false;       // a physics recording runs inside an open undo step
+    float recSeconds_ = 10.0f;   // what we last told Garuda Redact (linked in Scenario time)
     char renameBuf_[128] = {};
     char markerBuf_[128] = {};
     KeyRef markerEdit_;

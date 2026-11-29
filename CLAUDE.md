@@ -566,6 +566,8 @@ built entirely through the bridge (terrain, pad, model, `stInput`/`stVehicle`/`s
 **The bridge also registers the game where tools can find it, and serves a live view.** Besides
 `<cwd>/devbridge.json`, `EditorBridge::Start` writes `%LOCALAPPDATA%/Stratary/bridges/<pid>.json`
 (same fields + `dir`; removed in Stop, so a crashed game leaves one behind - readers check the pid).
+**Live link v2 (2026-11-29):** 4 views per block (time global, camera per view: Game / Custom / Entity GUID / scenario Cuts), time mode Scenario, `scene` path, env->client transport, `app.quit` / `app.show` / `camera.create`, `--background` + `--parent-pid`; SCENARIO.md "Garuda Redact link v2". The text below describes v1 details that still hold (readback, stepping).
+
 `dev/LiveLink` answers `live.open {width, height}` with a shared-memory block (`dev/LiveShared.h`,
 layout version 1 - Garuda Redact's `src/media/StrataryLink.cpp` holds a copy with offset asserts:
 change both and bump the version). After that nothing goes over the socket: the tool writes camera /

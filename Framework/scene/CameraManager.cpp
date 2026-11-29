@@ -106,7 +106,9 @@ Entity CameraManager::Override () {
     return cameraOverride;
 }
 
-bool CameraManager::DriveFromEntity (Scene& scene, Entity entity) {
+namespace {
+// the world transform of `entity` as a camera transform (+Z forward, +Y up, unscaled)
+bool EntityCameraTransform (Scene& scene, Entity entity, TransformComponent& cam) {
     const TransformComponent* t = scene.transforms.GetComponent(entity);
     if (t == nullptr) return false;
 
@@ -127,15 +129,19 @@ bool CameraManager::DriveFromEntity (Scene& scene, Entity entity) {
     basis.r[0] = right;
     basis.r[1] = up;
     basis.r[2] = fwd;
-    TransformComponent cam;
     XMStoreFloat4(&cam.rotation_local, XMQuaternionNormalize(XMQuaternionRotationMatrix(basis)));
     const XMFLOAT3 p = t->GetPosition();
     cam.SetWorldPosition(p.x, p.y, p.z);
     cam.SetDirty();
     cam.UpdateTransform();
 
-    HoldLens();
-    CameraComponent& camera = wi::scene::GetCamera();
+    return true;
+}
+} // namespace
+
+bool CameraManager::CameraFromEntity (Scene& scene, Entity entity, CameraComponent& camera) {
+    TransformComponent cam;
+    if (!EntityCameraTransform(scene, entity, cam)) return false;
     if (const CameraComponent* lens = scene.cameras.GetComponent(entity)) {
         camera.fov = lens->fov;
         camera.zNearP = lens->zNearP;
@@ -143,9 +149,17 @@ bool CameraManager::DriveFromEntity (Scene& scene, Entity entity) {
         camera.focal_length = lens->focal_length;
         camera.aperture_size = lens->aperture_size;
     }
+    camera.SetCustomProjectionEnabled(false);
+    camera.SetOrtho(false);
     camera.TransformCamera(cam);
     camera.UpdateCamera();
     return true;
+}
+
+bool CameraManager::DriveFromEntity (Scene& scene, Entity entity) {
+    if (!scene.transforms.Contains(entity)) return false;
+    HoldLens();
+    return CameraFromEntity(scene, entity, wi::scene::GetCamera());
 }
 
 GameCameraComponent* CameraManager::Main (Scene& scene) {

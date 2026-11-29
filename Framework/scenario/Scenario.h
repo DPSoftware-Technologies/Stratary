@@ -77,6 +77,7 @@ struct Track {
     std::string target;     // EntityGUID (empty for Camera Cuts)
     std::string label;      // shown in the editor (the entity name when bound)
     bool muted = false;     // a muted track is not applied
+    bool recorded = false;  // Transform keys made by Simulate & Record (one per frame; drawn as a bar)
 
     std::vector<Key> keys;        // keyed tracks, sorted by time
     std::vector<Cut> cuts;        // Camera Cuts, sorted by time

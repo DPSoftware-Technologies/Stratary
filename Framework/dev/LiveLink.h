@@ -12,7 +12,14 @@
 //   Free     the scene runs as it does; every frame while a tool is looking is rendered.
 //   Stepped  the scene is paused and stepped (PlayControl::Step, 1 / fps each) to the frame the
 //            tool asks for; an earlier frame restarts Play mode and steps again from the start.
-//            A frame is published only once the scene is there (slot.sceneFrame = the target).
+//            Pictures on the way are published too, flagged stepping (settled 0): a tool playing
+//            shows the newest; an export waits for slot.sceneFrame = the target and settled.
+//   Scenario the tool names a scenario and its time; ScenarioPlayer is set to it before the scene
+//            update (no stepping: exact in both directions); the game is held paused.
+// Views (layout v2): up to 4 cameras rendered each frame from the same scene state - the game
+// camera, a custom camera, a camera entity (EntityGUID), or the scenario's Camera Cuts camera.
+// The request may name a .gr3ds to open. The Scenario panel's transport goes to a tool linked in
+// Scenario time (SendTransport) so the tool's playhead and the scene stay one.
 // A tool that stops looking (no heartbeat for 3 s) stops the renders; a pause the link made is
 // released.
 //
@@ -44,6 +51,12 @@ public:
     void Shutdown ();
 
     bool Open () const;
+
+    // A tool is linked in Scenario time: it drives the scenario's time (the Scenario panel sends
+    //	its transport to the tool instead of playing by itself).
+    bool ScenarioClient () const;
+    // Tell the tool: 1 play, 2 pause, 3 seek (live::TransportCmd), at `time` of `scenario`.
+    void SendTransport (int cmd, const std::string& scenario, double time);
 
 private:
     LiveLink ();

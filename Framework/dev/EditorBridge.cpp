@@ -1438,6 +1438,12 @@ void EditorBridge::RegisterAll () {
         std::error_code ec;
         return Value(std::filesystem::absolute(path, ec).generic_u8string());
     });
+    Register("editor.screenshot", "{path} -> PNG of the Editor Viewport's last frame (editor mode)", [&app](const Value& a, std::string& err) {
+        const std::string path = a["path"].AsString();
+        if (path.empty()) { err = "path required"; return Value(); }
+        if (!app.Editor().SaveEditorViewShot(path)) { err = "the Editor Viewport has not rendered (editor.mode on first)"; return Value(); }
+        return Value(path);
+    });
     Register("net.play", "{clients=2, serverWindow=false} | {stop: true} -> the open scene as a local server + clients (editor's Net Play)",
         [&app](const Value& a, std::string& err) {
             st::dev::NetPlay& np = st::dev::NetPlay::Get();

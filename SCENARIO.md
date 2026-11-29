@@ -169,6 +169,27 @@ header alone to list scenarios / cameras.
   info, reopen in a fresh env = same values). Not yet: Camera Cuts on a real camera, the panel by
   hand, Event markers in Play mode.
 
+## Garuda Redact link v2 (2026-11-29)
+
+`dev/LiveShared.h` version 2: up to 4 views per link (several cameras of one scene state each frame), time
+mode Scenario (ScenarioPlayer set to the requested scenario + time, game held paused, exact both ways),
+camera modes Entity (EntityGUID) and Cuts (the scenario's cut camera), a .gr3ds path the env opens, and
+env->client transport (the Scenario panel / bridge scenario.play / set_time drive Garuda's playhead when it
+links in Scenario time). Stepped pictures on the way to the target are published too (flagged stepping).
+Bridge app.quit / app.show / camera.create. Flags --background (no window) and --parent-pid (quits with its
+starter). Garuda side: Stratary Scene + Stratary Camera sources (continue.md in Garuda Redact, 2026-11-29).
+
+## Recorder built (2026-11-29)
+
+Simulate & Record (Scenario panel; bridge `scenario.record_physics`): from Edit mode, Play mode stepped one
+frame at a time (1 / fps, physics on) while the scenario's other tracks play; every dynamic rigid body
+(mass > 0, not kinematic, without a hand-keyed Transform track) is captured per frame; Stop puts the
+scene back; one `recorded` Transform track per body (one key per frame, drawn as a bar) replaces earlier
+recordings. Playback = normal key evaluation: exact, scrubbable, the same in Garuda Redact. A Scenario-time
+link holds the game in PlayingNoPhysics (the scene ticks, physics off). The day / night clock is saved in
+the .gr3ds header. Not yet: particles / ragdolls / vehicles as separate recorded parts, compression of
+the per-frame keys.
+
 ## Order
 
 1. Camera Cuts + Transform + Activation + Event tracks, Record mode, save / load, play in game. (DONE v1, above)

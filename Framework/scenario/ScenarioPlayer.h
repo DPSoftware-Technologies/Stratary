@@ -26,6 +26,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace wi::scene { struct Scene; }
 
@@ -81,6 +82,18 @@ public:
     //	what the track type animates.
     static bool CaptureKey (wi::scene::Scene& scene, wi::ecs::Entity e, TrackType type, Key& out);
 
+    // ---- Simulate & Record: physics -> keys (SCENARIO.md "Recorder")
+    // Steps Play mode frame by frame (1 / fps, physics on) for `seconds` while the scenario's other tracks play,
+    //	keeps every dynamic rigid body's transform per frame, then stops Play mode (the scene is put back) and writes
+    //	one recorded Transform track per body into the active scenario (replacing earlier recordings). From then on
+    //	the motion plays like animation: exact, scrubbable, the same in Garuda Redact's export.
+    //	Bodies that already have a hand-keyed Transform track are left to it. False (error set) when it cannot start.
+    bool StartPhysicsRecording (wi::scene::Scene& scene, double seconds, double fps, std::string* error = nullptr);
+    void CancelPhysicsRecording ();
+    bool Recording () const { return rec_.on; }
+    float RecordingProgress () const { return rec_.total > 0 ? float(rec_.frame) / float(rec_.total) : 0.0f; }
+    const std::string& LastRecordingMessage () const { return recMessage_; }
+
 private:
     struct Original {
         bool hasTransform = false;
@@ -96,6 +109,23 @@ private:
         bool touchedLayer = false;
     };
     void Remember (wi::scene::Scene& scene, wi::ecs::Entity e, const std::string& guid, TrackType type);
+
+    struct Rec {
+        bool on = false;
+        double fps = 30.0;
+        int frame = 0;            // frames captured after the start picture
+        int total = 0;            // frames to capture
+        int64_t lastSceneFrame = -1;
+        bool stepAsked = false;
+        std::string scenario;
+        std::vector<std::string> guids;
+        std::vector<std::string> labels;
+        std::vector<std::vector<Key>> keys;   // per body
+    } rec_;
+    std::string recMessage_;
+    bool waitEdit_ = false;   // a recording ended: nothing is applied until Play mode has put the scene back
+    void RecordCapture (wi::scene::Scene& scene);
+    void RecordFinish (wi::scene::Scene& scene, bool keep);
 
     ScenarioSet set_;
     std::string active_;

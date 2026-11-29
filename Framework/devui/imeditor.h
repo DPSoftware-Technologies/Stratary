@@ -101,6 +101,8 @@ public:
     // Entering creates the editor render path; leaving frees it (after a GPU wait, since
     // the render targets may still be in flight).
     void SetEnabled(bool on);
+    // PNG of the Editor Viewport's last frame (bridge editor.screenshot). False when it has not rendered.
+    bool SaveEditorViewShot(const std::string& path);
     void Toggle() { SetEnabled(!enabled_); }
 
     // Editor Viewport view, for tools (bridge editor.view). Applied on the next Draw().

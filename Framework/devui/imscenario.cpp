@@ -4,6 +4,8 @@
 #include "imeditorhistory.h"
 #include "imhierarchy.h"             // SIMTARY_ENTITY_PAYLOAD
 #include "scenario/ScenarioPlayer.h"
+#include "dev/LiveLink.h"
+#include "dev/LiveShared.h"
 #include "scene/PlayControl.h"
 #include "stNativeComponent.h"
 #include "wiScene.h"
@@ -305,16 +307,39 @@ void ScenarioPanel::DrawToolbar (wi::scene::Scene& scene, Entity selected, Edito
     }
 
     ImGui::SameLine(0, 18);
-    if (ImGui::Button("|<")) p.SetTime(0.0);
+    // Linked to Garuda Redact in Scenario time: GR's playhead drives the time, so the transport
+    //	here drives GR (which then asks for the frames).
+    dev::LiveLink& link = dev::LiveLink::Get();
+    const bool remote = link.ScenarioClient();
+    if (!remote) remotePlaying_ = false;
+    if (ImGui::Button("|<")) {
+        p.SetTime(0.0);
+        if (remote) link.SendTransport((int)dev::live::TransportCmd::Seek, sc->name, 0.0);
+    }
     ImGui::SameLine();
-    if (ImGui::Button(p.Playing() ? "Pause" : "Play")) {
-        if (!p.Playing() && p.Time() >= sc->duration) p.SetTime(0.0);
-        p.Play(!p.Playing());
+    const bool playing = remote ? remotePlaying_ : p.Playing();
+    if (ImGui::Button(playing ? "Pause" : "Play")) {
+        if (remote) {
+            remotePlaying_ = !remotePlaying_;
+            link.SendTransport((int)(remotePlaying_ ? dev::live::TransportCmd::Play : dev::live::TransportCmd::Pause), sc->name, p.Time());
+        } else {
+            if (!p.Playing() && p.Time() >= sc->duration) p.SetTime(0.0);
+            p.Play(!p.Playing());
+        }
     }
     ImGui::SameLine();
     if (ImGui::Button("Stop")) {
         p.Play(false);
         p.SetTime(0.0);
+        if (remote) {
+            remotePlaying_ = false;
+            link.SendTransport((int)dev::live::TransportCmd::Pause, sc->name, 0.0);
+        }
+    }
+    if (remote) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "GR");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Garuda Redact drives this scenario's time: play / scrub here moves GR's playhead.");
     }
     ImGui::SameLine();
     ImGui::Checkbox("Loop", &p.loop);
@@ -338,6 +363,54 @@ void ScenarioPanel::DrawToolbar (wi::scene::Scene& scene, Entity selected, Edito
         AddTrackMenu(scene, selected, history);
         ImGui::EndPopup();
     }
+    ImGui::SameLine();
+    // Simulate & Record: physics -> recorded keys (exact playback in GR, scrubbable)
+    if (p.Recording()) {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "Recording %.0f %%", p.RecordingProgress() * 100.0f);
+        ImGui::ProgressBar(p.RecordingProgress(), ImVec2(130, 0), buf);
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) p.CancelPhysicsRecording();
+    } else {
+        if (recordOpen_) {
+            // the recording just ended: one undo step for the tracks it wrote
+            recordOpen_ = false;
+            CommitEdit(history, "Record Physics");
+        }
+        if (ImGui::Button("Simulate & Record")) {
+            recSeconds_ = (float)sc->duration;
+            ImGui::OpenPopup("RecordPhysics");
+        }
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("Runs the physics once, frame by frame, while this scenario plays,\n"
+                              "and keeps every dynamic rigid body's motion as recorded keys.\n"
+                              "Then it plays and scrubs exactly like animation (Garuda Redact too).\n"
+                              "Change the setup and record again to replace it.");
+        }
+    }
+    if (ImGui::BeginPopup("RecordPhysics")) {
+        ImGui::Text("Simulate & Record physics");
+        ImGui::SetNextItemWidth(120);
+        ImGui::DragFloat("Seconds", &recSeconds_, 0.1f, 0.1f, 3600.0f, "%.1f s");
+        ImGui::TextDisabled("%d frames at %.2f fps (the scenario's rate)", (int)std::lround(recSeconds_ * sc->fps), sc->fps);
+        if (!PlayControl::Get().IsEditing()) ImGui::TextColored(ImVec4(1, 0.5f, 0.4f, 1), "Stop Play mode first.");
+        if (ImGui::Button("Start")) {
+            BeginEdit();
+            std::string err;
+            if (p.StartPhysicsRecording(scene, recSeconds_, sc->fps, &err)) {
+                recordOpen_ = true;
+            } else {
+                editOpen_ = false;
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (!p.LastRecordingMessage().empty() && !p.Recording()) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", p.LastRecordingMessage().c_str());
+    }
+
     ImGui::SameLine(0, 18);
     ImGui::Checkbox("Snap", &snap_);
     ImGui::SameLine();
@@ -504,6 +577,16 @@ void ScenarioPanel::DrawTracks (wi::scene::Scene& scene, Entity& selected, Edito
                     itemSel ? IM_COL32(255, 255, 255, 255) : col);
                 dl->AddText(ImVec2(x + 8, y + 4), IM_COL32(220, 220, 220, 255), tr.markers[i].function.c_str());
                 if (rowHovered && std::fabs(io.MousePos.x - x) < 7) hoveredItem = { ti, i };
+            } else if (tr.recorded) {
+                // recorded physics: one bar from the first key to the last (no diamonds: one key per frame)
+                if (i == 0 && n > 1) {
+                    const float x1 = XAtTime(tr.keys[n - 1].time);
+                    dl->AddRectFilled(ImVec2(x, y + 4), ImVec2(x1, y + kRowH - 5), IM_COL32(200, 150, 60, 200), 3.0f);
+                    char rb[64];
+                    std::snprintf(rb, sizeof(rb), "recorded physics (%d frames)", n);
+                    dl->AddText(ImVec2(x + 5, y + 4), IM_COL32(20, 15, 5, 255), rb);
+                }
+                continue;
             } else {
                 // keyed: segment line to the next key, then the diamond
                 if (i + 1 < n) {
@@ -557,7 +640,12 @@ void ScenarioPanel::DrawTracks (wi::scene::Scene& scene, Entity& selected, Edito
     if (scrubbing_) {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
             p.Play(false);
-            p.SetTime(std::clamp(Snap(mouseT), 0.0, sc->duration));
+            const double t = std::clamp(Snap(mouseT), 0.0, sc->duration);
+            if (t != p.Time() || ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+                p.SetTime(t);
+                dev::LiveLink& link = dev::LiveLink::Get();
+                if (link.ScenarioClient()) link.SendTransport((int)dev::live::TransportCmd::Seek, sc->name, t);
+            }
         } else {
             scrubbing_ = false;
         }
@@ -602,7 +690,15 @@ void ScenarioPanel::DrawTracks (wi::scene::Scene& scene, Entity& selected, Edito
             CommitEdit(history, "Delete Keys");
         }
         if (ImGui::IsKeyPressed(ImGuiKey_K, false)) KeySelection(scene, selected, history);
-        if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) p.Play(!p.Playing());
+        if (ImGui::IsKeyPressed(ImGuiKey_Space, false)) {
+            dev::LiveLink& link = dev::LiveLink::Get();
+            if (link.ScenarioClient()) {
+                remotePlaying_ = !remotePlaying_;
+                link.SendTransport((int)(remotePlaying_ ? dev::live::TransportCmd::Play : dev::live::TransportCmd::Pause), sc->name, p.Time());
+            } else {
+                p.Play(!p.Playing());
+            }
+        }
     }
 
     // right-click: item menu or row menu

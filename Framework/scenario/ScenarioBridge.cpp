@@ -1,9 +1,12 @@
 #include "scenario/ScenarioBridge.h"
 
 #include "dev/EditorBridge.h"
+#include "dev/LiveLink.h"
+#include "dev/LiveShared.h"
 #include "io/Gr3ds.h"
 #include "scenario/Gr3dsScene.h"
 #include "scenario/ScenarioPlayer.h"
+#include "scene/DayNight.h"
 #include "stApp.h"
 #include "stNativeComponent.h"
 #include "wiScene.h"
@@ -63,6 +66,7 @@ Value ScenarioJson (const Scenario& s) {
         tj.Set("target", t.target);
         tj.Set("label", t.label);
         tj.Set("muted", t.muted);
+        tj.Set("recorded", t.recorded);
         tj.Set("keys", (int64_t)t.keys.size());
         tj.Set("cuts", (int64_t)t.cuts.size());
         tj.Set("bars", (int64_t)t.bars.size());
@@ -108,6 +112,7 @@ void RegisterBridgeCommands (st::dev::EditorBridge& bridge, st::App& app) {
         [&app] (const Value& a, std::string& err) {
         const std::string path = a["path"].AsString();
         if (path.empty()) { err = "path required"; return Value(); }
+        app.EnterEditForNewScene();
         if (!OpenGr3dsScene(app.sceneManager, path, &err)) return Value();
         return Value("loading " + path);
     });
@@ -153,6 +158,9 @@ void RegisterBridgeCommands (st::dev::EditorBridge& bridge, st::App& app) {
         o.Set("cameras", CamerasJson(S()));
         const Entity cut = p.CutCamera();
         o.Set("cut_camera", cut == INVALID_ENTITY ? Value() : Value(Label(S(), cut)));
+        o.Set("recording", p.Recording());
+        o.Set("recording_progress", double(p.RecordingProgress()));
+        o.Set("recording_message", p.LastRecordingMessage());
         return o;
     });
     bridge.Register("scenario.new", "{name='Scenario', duration=10, fps=30} -> the name it got (made active)",
@@ -195,13 +203,23 @@ void RegisterBridgeCommands (st::dev::EditorBridge& bridge, st::App& app) {
         if (ActiveOrError(err) == nullptr) return Value();
         p.Play(false);
         p.SetTime(std::max(0.0, a["t"].AsNumber(0.0)));
+        // linked to Garuda Redact in Scenario time: its playhead follows (like a scrub in the panel)
+        dev::LiveLink& link = dev::LiveLink::Get();
+        if (link.ScenarioClient()) link.SendTransport((int)dev::live::TransportCmd::Seek, p.ActiveName(), p.Time());
         return Value(p.Time());
     });
-    bridge.Register("scenario.play", "{on=true, loop?}", [] (const Value& a, std::string& err) {
+    bridge.Register("scenario.play", "{on=true, loop?} (linked to Garuda Redact in Scenario time: its transport plays / pauses)", [] (const Value& a, std::string& err) {
         ScenarioPlayer& p = ScenarioPlayer::Get();
         if (ActiveOrError(err) == nullptr) return Value();
         if (a["loop"].IsBool()) p.loop = a["loop"].AsBool();
-        p.Play(a["on"].AsBool(true));
+        const bool on = a["on"].AsBool(true);
+        dev::LiveLink& link = dev::LiveLink::Get();
+        if (link.ScenarioClient()) {
+            // Garuda Redact drives the time: it plays, and asks for the frames
+            link.SendTransport((int)(on ? dev::live::TransportCmd::Play : dev::live::TransportCmd::Pause), p.ActiveName(), p.Time());
+            return Value(on);
+        }
+        p.Play(on);
         return Value(p.Playing());
     });
     bridge.Register("scenario.key",
@@ -249,7 +267,47 @@ void RegisterBridgeCommands (st::dev::EditorBridge& bridge, st::App& app) {
         o.Set("keys", (int64_t)tr.keys.size());
         return o;
     });
-    bridge.Register("scenario.cut", "{t, camera: id|name} -> Camera Cuts: this camera from t", [S] (const Value& a, std::string& err) {
+    bridge.Register("camera.create", "{name, position[3], target?[3], fov_deg=60, near=0.1, far=1000} -> {id, guid}: a camera entity (CameraComponent) for Camera Cuts / Garuda's Camera clips",
+        [S] (const Value& a, std::string& err) {
+        WScene& scene = S();
+        const std::string name = a["name"].AsString().empty() ? std::string("Camera") : a["name"].AsString();
+        const Value& pos = a["position"];
+        XMFLOAT3 p(0, 1, -5);
+        if (pos.IsArray() && pos.size() == 3) p = XMFLOAT3(pos.At(0).AsFloat(), pos.At(1).AsFloat(), pos.At(2).AsFloat());
+        const Value& tg = a["target"];
+        XMFLOAT3 target(p.x, p.y, p.z + 1.0f);
+        if (tg.IsArray() && tg.size() == 3) target = XMFLOAT3(tg.At(0).AsFloat(), tg.At(1).AsFloat(), tg.At(2).AsFloat());
+        const Entity e = CreateLookAtCamera(scene, name, p, target, a["fov_deg"].AsFloat(60.0f), a["near"].AsFloat(0.1f), a["far"].AsFloat(1000.0f));
+        if (e == INVALID_ENTITY) { err = "camera not created"; return Value(); }
+        Value o = Value::Object();
+        o.Set("id", (int64_t)e);
+        o.Set("guid", wi::scene::EnsureEntityGUID(scene, e));
+        return o;
+    });
+    bridge.Register("daynight", "{time?: hours 0..24, running?: bool, hours_per_second?} -> {time, running, hours_per_second, sun_intensity}: the day / night clock (saved in a .gr3ds)",
+        [] (const Value& a, std::string&) {
+        st::DayNight& d = st::DayNight::Get();
+        if (a["time"].IsNumber()) d.settings.timeOfDay = std::fmod(std::max(0.0f, a["time"].AsFloat()), 24.0f);
+        if (a["running"].IsBool()) d.settings.running = a["running"].AsBool();
+        if (a["hours_per_second"].IsNumber()) d.settings.hoursPerSecond = a["hours_per_second"].AsFloat();
+        Value o = Value::Object();
+        o.Set("time", double(d.settings.timeOfDay));
+        o.Set("running", d.settings.running);
+        o.Set("hours_per_second", double(d.settings.hoursPerSecond));
+        o.Set("sun_intensity", double(d.settings.sunIntensity));
+        return o;
+    });
+    bridge.Register("scenario.record_physics", "{seconds?, fps?} | {cancel: true} -> Simulate & Record: physics stepped frame by frame into recorded keys of the active scenario (from Edit mode; poll scenario.list recording)",
+        [S] (const Value& a, std::string& err) {
+        ScenarioPlayer& p = ScenarioPlayer::Get();
+        if (a["cancel"].AsBool()) {
+            p.CancelPhysicsRecording();
+            return Value(true);
+        }
+        if (!p.StartPhysicsRecording(S(), a["seconds"].AsNumber(0.0), a["fps"].AsNumber(0.0), &err)) return Value();
+        return Value(true);
+    });
+    bridge.Register("scenario.cut","{t, camera: id|name} -> Camera Cuts: this camera from t", [S] (const Value& a, std::string& err) {
         WScene& scene = S();
         Scenario* sc = ActiveOrError(err);
         if (sc == nullptr) return Value();

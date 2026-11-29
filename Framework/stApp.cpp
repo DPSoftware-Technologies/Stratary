@@ -1,6 +1,7 @@
 #include "stApp.h"
 #include "stAppSystem.h"
 #include <SDL.h>
+#include <SDL_syswm.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -319,7 +320,7 @@ bool st::App::BeginDesktopSplash(bool streaming) {
     m_loadingScreen.SetSplashArt(std::move(art));
     m_loadingScreen.SetStatusText("starting engine");
     m_loadingScreen.SetProgress(2);
-    m_loadingScreen.Show();
+    if (!Background()) m_loadingScreen.Show();   // --background: no window at all
     desktopWaiting_ = true;
     desktopSplashStart_ = SDL_GetTicks64();
     return true;
@@ -349,10 +350,42 @@ st::render::detroit::SplashSettings st::App::MakeSplashSettings() const {
     return splash;
 }
 
+bool st::App::Background() {
+    static const bool bg = wi::arguments::HasArgument("--background") || wi::arguments::HasArgument("background");
+    return bg;
+}
+
+void st::App::ShowWindow(bool visible) {
+    if (window == nullptr) return;
+    if (visible) {
+        SDL_ShowWindow(window);
+        SDL_RestoreWindow(window);
+        SDL_RaiseWindow(window);
+#ifdef _WIN32
+        // A starter that passed STARTF_USESHOWWINDOW + SW_HIDE turns the process's first ShowWindow into a hide:
+        //	ask Windows directly once more if the window is still not on screen.
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        if (SDL_GetWindowWMInfo(window, &wm) && wm.subsystem == SDL_SYSWM_WINDOWS && !::IsWindowVisible(wm.info.win.window)) {
+            ::ShowWindow(wm.info.win.window, SW_SHOWNORMAL);
+            ::SetForegroundWindow(wm.info.win.window);
+        }
+#endif
+    } else {
+        SDL_HideWindow(window);
+    }
+}
+
+bool st::App::WindowVisible() const {
+    return window != nullptr && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN) == 0;
+}
+
 void st::App::RevealGameWindow() {
     // Game window first, splash second, so the desktop never shows through between them.
-    SDL_ShowWindow(window);
-    SDL_RaiseWindow(window);
+    if (!Background()) {
+        SDL_ShowWindow(window);
+        SDL_RaiseWindow(window);
+    }
     m_loadingScreen.Hide();
     m_loadingScreen.ClearSplashArt();
     loading_ = LoadingState{};
@@ -405,7 +438,7 @@ void st::App::Initialize() {
     // by st::Run, which runs after the App object is built, so the name is not known
     // until now. SetTitle is read once, at CreateWindow time on the window thread.
     if (!Config().name.empty()) m_loadingScreen.SetTitle(Config().name);
-    m_loadingScreen.Show();
+    if (!Background()) m_loadingScreen.Show();   // --background: no window at all
 
     // Map-load progress: scenes Emit "loading.progress" from wi::scene::LoadModel's
     // callback (see Scene1::Load). Payload is "<percent>|<status text>". The bus is
@@ -509,6 +542,11 @@ void st::App::Initialize() {
         Config().devUI != st::DevUIMode::Disabled && st::render::ChosenBackend() == st::render::Backend::Detroit) {
         st::PlayControl::Get().StartInEditMode();
         startInEdit_ = true;
+    }
+    // --background (Garuda Redact's env): Edit mode from the start, without opening the editor - scenes are built
+    //	and saved in their edit state; Play / Stop / Save State then behave like the editor's
+    if (Background() && st::render::ChosenBackend() == st::render::Backend::Detroit) {
+        st::PlayControl::Get().StartInEditMode();
     }
 
     // Gamepad backend policy: the project's default, overridden by whatever the player
@@ -674,6 +712,16 @@ bool st::App::SplashWorldReady(std::string& status) {
     return true;
 }
 
+void st::App::EnterEditForNewScene() {
+    st::PlayControl& play = st::PlayControl::Get();
+    if (play.IsEditing()) return;
+    playSnapshot_.Clear();
+    playBaseline_.clear();
+    play.StartInEditMode();
+    st::TemplatePools::Get().ForgetInstances();
+    st::ScriptSystem::Get().Shutdown();
+}
+
 void st::App::RecordPlayBaseline() {
     std::vector<wi::ecs::Entity> all;
     st::GatherSceneEntities(wi::scene::GetScene(), all);
@@ -805,7 +853,7 @@ void st::App::Update(float dt) {
         loading_.percent = -1;
         loading_.status  = "loading " + loading_.scene;
         m_loadingScreen.SetStatusText(loading_.status);
-        m_loadingScreen.Show();
+        if (!Background()) m_loadingScreen.Show();   // --background: no window at all
     }
 
     // The transport decides how much time the SCENE sees. Everything above this line -

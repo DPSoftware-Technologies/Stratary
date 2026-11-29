@@ -273,6 +273,7 @@ nbt::Tag Scenario::Save () const {
         tt.putString("target", t.target);
         tt.putString("label", t.label);
         tt.putBool("muted", t.muted);
+        if (t.recorded) tt.putBool("recorded", true);
         if (!t.keys.empty()) {
             nbt::Tag kl = nbt::Tag::List(nbt::Type::Compound);
             for (const Key& k : t.keys) {
@@ -343,6 +344,7 @@ bool Scenario::Load (const nbt::Tag& s) {
             t.target = tt.getString("target");
             t.label = tt.getString("label");
             t.muted = tt.getBool("muted");
+            t.recorded = tt.getBool("recorded");
             const int n = ChannelCount(t.type);
             if (const nbt::Tag* kl = tt.get("keys"); kl && kl->isList()) {
                 for (const nbt::Tag& kt : kl->items) {

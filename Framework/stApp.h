@@ -409,6 +409,21 @@ protected:
     // Ask the app to quit at the top of the next frame.
     void RequestQuit() { isStop = true; }
 
+public:
+    // Bridge app.quit (an outside tool closing the env it started).
+    void Quit() { RequestQuit(); }
+    // A scene is about to be opened / made for an outside tool while the game plays: go to Edit mode without the
+    //	Play-mode snapshot (it belongs to the scene going away), so what is built in the new scene is the edit state
+    //	and Stop / Save State keep it.
+    void EnterEditForNewScene();
+    // --background: the window starts (and stays) hidden until ShowWindow(true) - a picture
+    //	source for an outside tool (Garuda Redact starts GarudaEnv this way). Bridge app.show.
+    static bool Background();
+    void ShowWindow(bool visible);
+    bool WindowVisible() const;
+
+protected:
+
 private:
     BacklogViewer backlogViewer;
     DisplaySettings  displaySettings_;

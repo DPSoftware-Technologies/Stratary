@@ -73,6 +73,8 @@ public:
     // (+Z forward, +Y up, like stMainCamera), with its CameraComponent lens when it has one.
     // False when the entity has no transform.
     static bool DriveFromEntity (wi::scene::Scene& scene, wi::ecs::Entity entity);
+    // The same view written into any camera (a live link's own view). Keeps out.width / height.
+    static bool CameraFromEntity (wi::scene::Scene& scene, wi::ecs::Entity entity, wi::scene::CameraComponent& out);
     static wi::ecs::Entity MainEntity (wi::scene::Scene& scene);
 
     // Make the camera on `entity` the main one. An entity without a camera component gets an

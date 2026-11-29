@@ -2741,6 +2741,7 @@ void st::EditorUI::Draw(App& app, wi::RenderPath3D& gamePath, Entity& selected)
 		if (!open.empty())
 		{
 			std::string err;
+			app.EnterEditForNewScene();
 			if (st::scenario::OpenGr3dsScene(app.sceneManager, open, &err))
 				lastSaveMessage_ = "opening " + wi::helper::GetFileNameFromPath(open);
 			else
@@ -3023,6 +3024,14 @@ bool st::EditorUI::GameImageWanted() const
 	if (drawFrame_ < ImGui::GetFrameCount() - 1)
 		return true;
 	return gameShownFrame_ >= drawFrame_;
+}
+
+bool st::EditorUI::SaveEditorViewShot(const std::string& path)
+{
+	if (!editorPath_)
+		return false;
+	const wi::graphics::Texture* rt = editorPath_->GetLastPostprocessRT();
+	return rt != nullptr && rt->IsValid() && wi::helper::saveTextureToFile(*rt, path);
 }
 
 void st::EditorUI::RenderEditorView(float dt)
