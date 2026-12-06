@@ -24,6 +24,17 @@
 #include <string>
 #include <vector>
 
+#include <packlib/Hash.h>
+
+// The project's pack identity, baked in by simtary_add_app from assets/project.stpd
+// (app_id / family_id). Empty when the project has none: only generic packs mount.
+#ifndef ST_PACK_APP_ID
+#define ST_PACK_APP_ID ""
+#endif
+#ifndef ST_PACK_FAMILY_ID
+#define ST_PACK_FAMILY_ID ""
+#endif
+
 #ifndef _WIN32
 #include <cerrno>
 #include <unistd.h>
@@ -319,11 +330,26 @@ int st::Run(int argc, char* argv[], AppConfig& config, App& application) {
     // splash, the shader warm-up and the first scene all resolve through the packs
     // without one of them having been special-cased. A path no pack holds falls through
     // to the filesystem, so mounting nothing changes nothing.
+    //
+    // Identity and keys first: an app-specific pack checks the first, an encrypted one
+    // asks for the second, both inside Mount().
+    {
+        const std::string appId    = !config.packAppId.empty()    ? config.packAppId    : std::string(ST_PACK_APP_ID);
+        const std::string familyId = !config.packFamilyId.empty() ? config.packFamilyId : std::string(ST_PACK_FAMILY_ID);
+        st::AssetSystem::Get().SetIdentity(pk::AppIdFromString(appId), pk::AppIdFromString(familyId));
+        st::AssetSystem::Get().SetKeyProvider(config.packKeyProvider, config.packKeyUserdata);
+    }
     for (const std::string& packPath : config.assetPacks) {
         std::string packError;
         if (st::AssetSystem::Get().Mount(packPath, config.assetMountPoint, &packError,
                                          config.assetPacksVerify))
             continue;
+
+        // Built for another application: not ours, not broken. Skip it quietly.
+        if (st::AssetSystem::Get().LastMountError() == st::asset::OpenError::AppMismatch) {
+            printf("Asset package %s skipped: %s\n", packPath.c_str(), packError.c_str());
+            continue;
+        }
 
         printf("Asset package %s could not be mounted: %s\n", packPath.c_str(), packError.c_str());
         if (config.assetPacksRequired) {

@@ -685,6 +685,15 @@ target_compile_features(Simtary_AppFlags INTERFACE cxx_std_17)
 add_subdirectory(libs/SDL2)
 add_subdirectory(Engine)        # the Simtary4 engine core; defines the `Simtary` target
 
+# packlib: the asset pack container (libs/packlib, a standalone library - its own
+# CMakeLists.txt builds it with no Stratary at all). Added AFTER the project-wide flags:
+# it uses no exceptions or RTTI and must stay ABI-consistent with the engine. zstd is the
+# engine's vendored copy - headers from here, symbols from whoever links it (the engine
+# for games, tools/stpack_zstd.cpp for the tools) - so a game never carries two zstds.
+set(PACKLIB_ZSTD_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/Engine/Utility/zstd" CACHE PATH "" FORCE)
+add_subdirectory(libs/packlib)
+set_target_properties(packlib PROPERTIES FOLDER "Simtary/Libs")
+
 # libgfx: Adafruit-GFX-compatible software 2D rasterizer
 # Added AFTER the project-wide /EHsc- /GR- flags (unlike sentry/libzmq/openal): it
 # uses neither exceptions nor RTTI, so inheriting them is correct and keeps its
@@ -861,12 +870,10 @@ else()
         tools/stpack.cpp
         tools/stpack_zstd.cpp
         Framework/io/Nbt.cpp
-        Framework/io/asset/AssetPack.cpp
-        Framework/io/asset/AssetPackWriter.cpp
         Framework/io/asset/SceneDescriptor.cpp
     )
     target_include_directories(stpack PRIVATE Framework Engine)
-    target_link_libraries(stpack PRIVATE Simtary::AppFlags)
+    target_link_libraries(stpack PRIVATE Simtary::AppFlags packlib)
     # zstd's thread pool: glibc before 2.34 keeps pthread in its own library (the portable
     # Linux build is made against 2.31 - MULTIPLAYER.md).
     find_package(Threads REQUIRED)
@@ -971,14 +978,18 @@ if (SIMTARY_BUILD_TESTS)
         tests/asset_pack_test.cpp
         tools/stpack_zstd.cpp
         Framework/io/Nbt.cpp
-        Framework/io/asset/AssetPack.cpp
-        Framework/io/asset/AssetPackWriter.cpp
         Framework/io/asset/SceneDescriptor.cpp
     )
     target_include_directories(asset_pack_test PRIVATE Framework Engine)
-    target_link_libraries(asset_pack_test PRIVATE Simtary::AppFlags)
+    target_link_libraries(asset_pack_test PRIVATE Simtary::AppFlags packlib)
     set_target_properties(asset_pack_test PROPERTIES FOLDER "Simtary/Tests")
     add_test(NAME asset_pack_test COMMAND asset_pack_test)
+
+    # packlib's own tests (identity, encryption, tamper), built against the engine's zstd.
+    add_executable(packlib_test libs/packlib/tests/packlib_test.cpp tools/stpack_zstd.cpp)
+    target_link_libraries(packlib_test PRIVATE Simtary::AppFlags packlib)
+    set_target_properties(packlib_test PROPERTIES FOLDER "Simtary/Tests")
+    add_test(NAME packlib_test COMMAND packlib_test)
 
     # The authored terrain data (Framework/terrain): brushes, paint, undo snapshots, the
     # save blob, generator and heightmap import. Links the engine for zstd, noise and the

@@ -52,6 +52,17 @@ namespace fs = std::filesystem;
 #ifndef ST_DEV_PACK_ON_CONFLICT
 #define ST_DEV_PACK_ON_CONFLICT ""
 #endif
+// Pack identity, the same the build stamps (simtary_add_app). Dev syncs never encrypt:
+// the key belongs to the release build, not to every developer's launch.
+#ifndef ST_PACK_APP_ID
+#define ST_PACK_APP_ID ""
+#endif
+#ifndef ST_PACK_FAMILY_ID
+#define ST_PACK_FAMILY_ID ""
+#endif
+#ifndef ST_PACK_SPECIFIC
+#define ST_PACK_SPECIFIC 0
+#endif
 #ifndef ST_PROJECT_CONTENT_DIR
 #define ST_PROJECT_CONTENT_DIR ""
 #endif
@@ -131,7 +142,9 @@ uint64_t SourceHash (size_t& files) {
         h = Fnv(h, &t, sizeof(t));
     }
     const std::string settings = std::string(ST_DEV_PACK_NAME) + "|" + std::to_string(ST_DEV_PACK_PART_SIZE) +
-                                 "|" + ST_DEV_PACK_ON_CONFLICT + "|" + std::to_string(kSyncLevel);
+                                 "|" + ST_DEV_PACK_ON_CONFLICT + "|" + std::to_string(kSyncLevel) +
+                                 "|" + ST_PACK_APP_ID + "|" + ST_PACK_FAMILY_ID + "|" +
+                                 std::to_string(ST_PACK_SPECIFIC);
     return Fnv(h, settings.data(), settings.size());
 }
 
@@ -299,6 +312,13 @@ SyncReport SyncAssets (bool force, const std::function<void(const std::string&)>
         args.push_back("--name");      args.push_back(ST_DEV_PACK_NAME);
         args.push_back("--part-size"); args.push_back(std::to_string(ST_DEV_PACK_PART_SIZE));
         args.push_back("--level");     args.push_back(std::to_string(kSyncLevel));
+        if (std::string(ST_PACK_APP_ID).size() > 0) {
+            args.push_back("--app-id"); args.push_back(ST_PACK_APP_ID);
+        }
+        if (std::string(ST_PACK_FAMILY_ID).size() > 0) {
+            args.push_back("--family-id"); args.push_back(ST_PACK_FAMILY_ID);
+        }
+        if (ST_PACK_SPECIFIC) args.push_back("--specific");
 
         const int code = RunTool(ST_DEV_STPACK, args, kLogFile);
         if (code != 0) {

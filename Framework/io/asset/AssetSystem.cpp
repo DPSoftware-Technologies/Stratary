@@ -94,7 +94,17 @@ AssetSystem::~AssetSystem () {
 bool AssetSystem::Mount (const std::string& strdPath, const std::string& mountPoint,
                          std::string* error, bool verify) {
     auto pack = std::make_unique<asset::AssetPack>();
-    if (!pack->Open(strdPath, error, verify)) return false;
+    asset::OpenOptions options;
+    options.verifyParts = verify;
+    options.appId       = appId_;
+    options.familyId    = familyId_;
+    options.keyProvider = keyProvider_;
+    options.keyUserdata = keyUserdata_;
+    if (!pack->Open(strdPath, options, error)) {
+        lastMountError_ = pack->LastOpenError();
+        return false;
+    }
+    lastMountError_ = asset::OpenError::None;
 
     MountEntry m;
     m.mountPoint = NormaliseMountPoint(mountPoint);

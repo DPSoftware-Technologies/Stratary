@@ -238,7 +238,7 @@ bool ParseSceneDescriptor (const uint8_t* data, uint64_t size, SceneDescriptor& 
 //
 // `writer` may be null, in which case the resources are dropped and only the entity
 // payload is written - useful for inspecting a map, useless for running one.
-class AssetPackWriter;
+// AssetPackWriter / AssetPack are packlib's (pk::), visible here through AssetFormat.h.
 
 // Split one .wiscene and build its SceneDescriptor, handing every embedded resource to
 // `writer`. Does not write anything itself - the caller decides whether the .stsd
@@ -275,7 +275,7 @@ bool ConvertWiscene (const std::string& wiscenePath,
 // The reverse: rebuild a .wiscene from a descriptor plus a pack to pull its resources
 // out of. `pack` may be null, which produces a scene with no embedded resources - valid,
 // loadable, and untextured.
-class AssetPack;
+
 bool RebuildWiscene (const SceneDescriptor& scene,
                      const AssetPack*       pack,
                      std::vector<uint8_t>&  out,

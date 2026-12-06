@@ -44,7 +44,8 @@ Stratary/
 │                   LUA, Utility, shaders/ (HLSL source), offlineshadercompiler
 ├── Framework/      the layer this workspace adds on top of the core (see below)
 ├── libs/           vendored third-party. ImGui/ImGuizmo/libzmq/SDL2/RmlUi/Taipan/filament are
-│                   git submodules, libgfx and faust are checked in
+│                   git submodules, libgfx and faust are checked in. packlib is OUR
+│                   standalone asset-pack library (placeholder name), kept engine-free
 ├── include/        vendored headers: faust ABI, stb_image
 ├── assets/         engine-side assets: ImGui + StLensFlare shaders, faust_arch.h
 ├── shaders/        COMPILED engine shader cache, committed. Staged into every game's
@@ -100,7 +101,7 @@ library) because each app needs its own generated `version.h` and `AppConfig`.
 | `video/TjcVideo.*`, `video/tjc.h` | CPU player for TJC streams (tiled-JPEG + motion comp + QOA, vendored single header from `E:/tjc`, decoder only; the vendored copy's try/catch go through `TJC_TRY`/`TJC_CATCH_ALL` for `-fno-exceptions`). Converts only the tiles a frame carried to RGBA8 (BT.709 from 720 lines up). Audio is lifted out by a parse-only pass at Open and served as an `IAudioDecoder` - NOT through the engine's QOA reader, which assumes fixed 5120-sample frames while TJC writes one short QOA frame per video frame. |
 | `io/` | `Nbt` (the `.stad`/`.stcd` format), `NbtStore`, `SettingsManager`, `SaveGame`, `PlayerPrefs`, `UserData` (LocalLow path resolver). |
 | `io/model/` | **Model import**: `.gltf`/`.glb` through tinygltf v3, `.fbx` and `.obj`/`.mtl` through ufbx. `st::model::Import()` builds nodes, meshes, PBR materials, skins and animations straight into a `wi::scene::Scene`. Images embedded in a `.glb` are registered as `embedded/<stem>/<name>_<hash>.<ext>` with the extension sniffed from the bytes (the resource manager types resources by extension; Blender names images without one, which imported white) and held in `ImportContext::embeddedResources` with their file data until the materials load them (the manager holds resources weakly). Both loaders are C — this workspace is `_HAS_EXCEPTIONS=0`, and a throwing C++ parser would need its own exception settings behind a C boundary. Every byte reaches them through `wi::helper::FileRead`, so a model inside a mounted asset package imports like one on disk. |
-| `io/asset/` | **The asset package**: `.strd` index + `.stafp<N>` payload parts + `.stsd` maps. `AssetFormat.h` is the on-disk layout, `AssetPack` reads it, `AssetPackWriter` builds it, `SceneDescriptor` splits and rebuilds `.wiscene`, `StHash.h` is XXH64. `AssetSystem` is the only engine-aware file: it mounts packages and installs `wi::helper::SetAssetSourceOverride` so every engine read resolves through them. Reach it anywhere via `st::AssetSystem::Get()`, or `App::Assets()`. |
+| `io/asset/` | **The asset package**: `.strd` index + `.stafp<N>` payload parts + `.stsd` maps. The CONTAINER (index, parts, reader, writer, XXH64, app identity, encryption) is **packlib** (`libs/packlib`, namespace `pk`, a standalone library with its own CMake, CLI and tests - it must never include engine or Framework headers; its CMakeLists fails the build if it does). `AssetFormat.h` / `AssetPack.h` / `AssetPackWriter.h` / `StHash.h` here are thin forwarders that pull `pk` into `st::asset`, so engine code keeps its spelling; `AssetFormat.h` also holds Stratary's own `.stsd` layout and `AssetFlag_FromScene` (= `pk::AssetFlag_App0`). `SceneDescriptor` splits and rebuilds `.wiscene` and registers Stratary's extensions (wiscene/stsd/sttd/staod/tp) with `pk::RegisterExtension` at static init. `AssetSystem` is the only engine-aware file: it mounts packages (with the app identity and key provider st::Run gives it - see below) and installs `wi::helper::SetAssetSourceOverride` so every engine read resolves through them. Android serves packs out of the APK through `pk::SetMapFallback` (installed by `io/ApkFiles.cpp` Init). Reach it anywhere via `st::AssetSystem::Get()`, or `App::Assets()`. |
 | `script/` | **Taipan scripting** (Lua stays in the engine). `ScriptSystem` owns the one VM (main thread, created on first use, coroutines stepped on scene time after the scene update), `ScriptBindings.cpp` is the engine API scripts see (`scene.find`, `log.*`, `Entity`), `ScriptComponent` is `stScript` - one script instance per entity. Talks to Taipan only through `libs/TaipanBridge/StTaipan.h`. |
 | `script/InputBindings.*` | **Taipan input by control name** (2026-11-26): `Input.GetControl/GetControlDown/GetControlUp/GetStick` read `"e"`, `"pad a"`, `"pad leftstick"`, `"xr right trigger"`...; `Input.UseMap/Bind/BindAxis/BindVector/Unbind` edit the action map `Input.GetButton/GetAxis` read (restored when the VM shuts down, i.e. on Stop); `XR.ControllerTracked/Position/Rotation/Vibrate`. |
 | `input/InputActions.*` | **The action-map input model**, in the shape Unity's Input System uses: `Registry` (every map the game registered) → `ActionMap` ("Player", "UI") → `Action` (a name plus a control type: Button / Axis / Vector2) → `Binding` (one control, optionally a composite arm, with scale/invert processors). `ActionRuntime` evaluates one map for one player index. Bindings cover keyboard, mouse (button, delta, wheel), gamepad (button, axis, stick) and touch. |
@@ -796,8 +797,25 @@ a lazy map needs a lock there. Mapping is address space, not memory: a 40 GB pac
 costs 40 GB of a 128 TB address space and no RAM, with pages arriving from the page
 cache on touch.
 
+**Packs carry an app identity and may be encrypted (packlib, 2026-12-06).** A game's
+packs are APP-SPECIFIC by default: `simtary_add_app` stamps them with the project's app ID
+(`app_id` in `assets/project.stpd`, chosen once; fallback `organization.name` lower-cased)
+and optional `family_id`, passes `--app-id/--family-id/--specific` to stpack, and bakes
+`ST_PACK_APP_ID` / `ST_PACK_FAMILY_ID` into the framework; `st::Run` hands them to
+`AssetSystem::SetIdentity` before mounting, and a pack built for another app is SKIPPED
+(`OpenError::AppMismatch`), never fatal. `PACK_GENERIC` opts out. Encryption is opt-in:
+`simtary_add_app(PACK_KEY_FILE <file outside the repo> [PACK_KEY_ID n])` (key from
+`packlib keygen`); the GAME supplies the key at runtime through
+`AppConfig::packKeyProvider` - the engine never holds or chooses keys. Encrypted packs
+are format version 2 (unencrypted stay version 1, readable by older builds); a sealed
+stored asset loses the zero-copy mapped pointer but keeps ranged reads. Dev-build syncs
+stamp identity but never encrypt. stpack reads encrypted packs with
+`--key-file/--key/--password/--password-env`; `stpack info` shows identity and
+encryption without a key. Tests: `packlib_test` (identity, encryption, tamper) beside
+`asset_pack_test`.
+
 **The packer is a build step, so it links no engine.** `tools/stpack` builds from
-`Framework/io/asset/*` + `Framework/io/Nbt.cpp` + its own copy of zstd
+`libs/packlib` + `Framework/io/asset/SceneDescriptor.cpp` + `Framework/io/Nbt.cpp` + its own copy of zstd
 (`tools/stpack_zstd.cpp`, the same `extern "C" { #include zstd.c }` trick as
 `Engine/Utility/utility_common.cpp`). It is a normal target rather than a configure-time
 bootstrap like the `.stpd` reader, because it is needed while a game BUILDS, not while

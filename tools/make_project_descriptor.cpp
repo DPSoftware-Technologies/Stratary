@@ -47,6 +47,11 @@ void Usage() {
         "  --organization <text>       user data folder: LocalLow/<org>/<name>/\n"
         "  --copyright <text>          shown in the About window and the exe metadata\n"
         "  --version <x.y.z>           product version baked into the exe\n"
+        "  --app-id <name>             pack identity, chosen ONCE and never renamed\n"
+        "                              (e.g. dpsoftware.milistry); app-specific packs\n"
+        "                              mount only in this app\n"
+        "  --family-id <name>          optional: apps that may share packs (game,\n"
+        "                              dedicated server, sequel)\n"
         "\n"
         "  [build]\n"
         "  --icon <path>               .ico compiled into the executable\n"
@@ -125,6 +130,8 @@ int main (int argc, char* argv[]) {
         if (text("--organization", "project", "organization")) continue;
         if (text("--copyright",    "project", "copyright"))    continue;
         if (text("--version",      "project", "version"))      continue;
+        if (text("--app-id",       "project", "app_id"))       continue;
+        if (text("--family-id",    "project", "family_id"))    continue;
         if (text("--icon",         "build",   "icon"))         continue;
         if (text("--target-name",  "build",   "target_name"))  continue;
 
@@ -144,6 +151,8 @@ int main (int argc, char* argv[]) {
         EmitCMake(root, "project", "organization", "ST_PROJECT_ORGANIZATION");
         EmitCMake(root, "project", "copyright",    "ST_PROJECT_COPYRIGHT");
         EmitCMake(root, "project", "version",      "ST_PROJECT_VERSION");
+        EmitCMake(root, "project", "app_id",       "ST_PROJECT_APP_ID");
+        EmitCMake(root, "project", "family_id",    "ST_PROJECT_FAMILY_ID");
         EmitCMake(root, "build",   "icon",         "ST_PROJECT_ICON");
         EmitCMake(root, "build",   "target_name",  "ST_PROJECT_TARGET_NAME");
         return 0;

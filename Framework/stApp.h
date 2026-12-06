@@ -41,6 +41,7 @@
 #include "render/detroit/DetroitRenderer.h"
 #include "render/detroit/DetroitSplash.h"
 #include "render/hurricanes/HurricanesRenderer.h"
+#include <packlib/Crypto.h>
 #include "display/DisplaySettings.h"
 #include "io/SettingsManager.h"
 #include "io/asset/AssetSystem.h"
@@ -188,6 +189,22 @@ struct AppConfig {
     // Hash every part on mount. A full sequential read of the whole package, so it is
     // for an installer or a "verify game files" menu item, not for every launch.
     bool assetPacksVerify = false;
+
+    // Pack identity (packlib app-specific packs). A pack built app-specific mounts only
+    // when its app ID - or its family ID - matches these; a pack for another app is
+    // skipped, not treated as broken. Empty = the IDs the build baked in from
+    // assets/project.stpd (app_id / family_id, see simtary_add_app), which is what a
+    // project normally wants.
+    std::string packAppId;
+    std::string packFamilyId;
+
+    // Key management for encrypted packs is the GAME's job: the engine only asks. The
+    // provider is called once per encrypted pack at mount with the pack's key ID and
+    // fills in a raw key or a password (packlib/Crypto.h). Without one an encrypted
+    // pack does not mount. A key compiled into the game stops casual extraction, not a
+    // determined reverse engineer - see libs/packlib/README.md.
+    pk::KeyProvider packKeyProvider = nullptr;
+    void*           packKeyUserdata = nullptr;
 
     // Which graphics backend to start on. Auto is the platform default - DirectX 12
     // on Windows, Vulkan everywhere else. A player's saved choice (the Display panel)

@@ -1,5 +1,6 @@
-#include "AssetPackWriter.h"
-#include "StHash.h"
+#include "packlib/PackWriter.h"
+#include "packlib/Hash.h"
+#include "Seal.h"
 
 #include <algorithm>
 #include <chrono>
@@ -7,11 +8,11 @@
 #include <filesystem>
 #include <fstream>
 
-#include "Utility/zstd/zstd.h"
+#include <zstd.h>
 
 namespace fs = std::filesystem;
 
-namespace st::asset {
+namespace pk {
 
 namespace {
 
@@ -22,7 +23,17 @@ void SetError (std::string* error, const std::string& text) {
 // std::filesystem::path built from a UTF-8 std::string. u8path is the C++17 spelling
 // that says "these bytes are UTF-8"; the plain path constructor would take them as the
 // active ANSI code page on Windows and mangle any non-ASCII asset name.
-fs::path U8Path (const std::string& s) { return fs::u8path(s); }
+fs::path U8Path (const std::string& s) {
+#if defined(__cpp_char8_t)
+    return fs::path(std::u8string(s.begin(), s.end()));
+#else
+    return fs::u8path(s);
+#endif
+}
+std::string FromPath (const fs::path& p) {
+    const auto s = p.u8string();
+    return std::string(s.begin(), s.end());
+}
 
 uint64_t NowSeconds () {
     return static_cast<uint64_t>(
@@ -117,6 +128,36 @@ bool AssetPackWriter::Begin (const std::string& outDir, const std::string& baseN
         options_.uuidHi = Hash64(&options_.buildTimestamp, sizeof(uint64_t), options_.uuidLo);
     }
 
+    if (options_.encrypt.enabled) {
+        if (!RandomBytes(salt_, sizeof(salt_))) {
+            SetError(error, "the operating system refused random bytes for the pack salt");
+            return false;
+        }
+        uint8_t master[kKeySize];
+        passwordKdf_ = !options_.encrypt.password.empty();
+        if (passwordKdf_) {
+            if (!seal::PasswordToKey(options_.encrypt.password, salt_, options_.encrypt.kdfMemoryKiB,
+                                     options_.encrypt.kdfPasses, master)) {
+                SetError(error, "out of memory deriving the key from the password");
+                return false;
+            }
+        } else {
+            static const uint8_t zero[kKeySize] = {};
+            if (std::memcmp(options_.encrypt.key, zero, kKeySize) == 0) {
+                SetError(error, "encryption is on but neither a key nor a password was given");
+                return false;
+            }
+            std::memcpy(master, options_.encrypt.key, kKeySize);
+        }
+        seal::DeriveSubkey(master, salt_, subkey_);
+        Wipe(master, sizeof(master));
+        // The caller's copies stay the caller's business; ours go now.
+        Wipe(options_.encrypt.key, sizeof(options_.encrypt.key));
+        if (!options_.encrypt.password.empty())
+            Wipe(&options_.encrypt.password[0], options_.encrypt.password.size());
+        options_.encrypt.password.clear();
+    }
+
     std::error_code ec;
     fs::create_directories(U8Path(outDir_), ec);
     if (ec) {
@@ -143,6 +184,9 @@ void AssetPackWriter::Abort () {
     partAssetCount_ = 0;
     partOversized_  = false;
     open_           = false;
+    Wipe(subkey_, sizeof(subkey_));
+    Wipe(salt_, sizeof(salt_));
+    passwordKdf_ = false;
 }
 
 // parts
@@ -295,6 +339,67 @@ bool AssetPackWriter::EncodePayload (const uint8_t* src, uint64_t size, Codec& c
     return true;
 }
 
+// sealing
+
+bool AssetPackWriter::SealPayload (uint64_t assetId, uint64_t originalSize, Codec codec,
+                                   std::vector<uint8_t>& payload, uint32_t& segmentSize,
+                                   std::string* error) {
+    // The plaintext of each segment, as [begin, end) into `payload`.
+    std::vector<std::pair<uint64_t, uint64_t>> spans;
+
+    if (codec == Codec::ZstdChunked) {
+        ChunkTableHeader table{};
+        std::memcpy(&table, payload.data(), sizeof(table));
+        std::vector<uint64_t> frames(table.frameCount + 1);
+        std::memcpy(frames.data(), payload.data() + sizeof(table), frames.size() * sizeof(uint64_t));
+        for (uint32_t f = 0; f < table.frameCount; ++f) spans.emplace_back(frames[f], frames[f + 1]);
+        segmentSize = table.chunkSize;
+    } else if (codec == Codec::Zstd) {
+        spans.emplace_back(0, payload.size());
+        segmentSize = 0;   // one segment, not seekable - like the codec itself
+    } else {
+        segmentSize = options_.chunkSize;
+        const uint64_t n = payload.empty() ? 1 : (payload.size() + segmentSize - 1) / segmentSize;
+        for (uint64_t i = 0; i < n; ++i)
+            spans.emplace_back(i * segmentSize, std::min<uint64_t>(payload.size(), (i + 1) * segmentSize));
+    }
+    if (spans.empty() || spans.size() > 0xFFFFFFFFull) {
+        SetError(error, "asset cannot be segmented for encryption");
+        return false;
+    }
+
+    const uint32_t count = static_cast<uint32_t>(spans.size());
+    const size_t tableBytes = sizeof(ChunkTableHeader) + size_t(count + 1) * sizeof(uint64_t);
+    std::vector<uint8_t> out(tableBytes);
+    std::vector<uint64_t> offsets(count + 1);
+
+    ChunkTableHeader head{};
+    head.chunkSize        = segmentSize;
+    head.frameCount       = count;
+    head.uncompressedSize = originalSize;
+    std::memcpy(out.data(), &head, sizeof(head));
+
+    seal::SegmentContext ctx;
+    ctx.packUuidLo   = options_.uuidLo;
+    ctx.packUuidHi   = options_.uuidHi;
+    ctx.assetId      = assetId;
+    ctx.originalSize = originalSize;
+    ctx.segmentCount = count;
+
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t len = spans[i].second - spans[i].first;
+        offsets[i] = out.size();
+        const size_t at = out.size();
+        out.resize(at + static_cast<size_t>(len) + kTagSize);
+        seal::SealSegment(subkey_, ctx, i, payload.data() + spans[i].first,
+                          static_cast<size_t>(len), out.data() + at);
+    }
+    offsets[count] = out.size();
+    std::memcpy(out.data() + sizeof(ChunkTableHeader), offsets.data(), offsets.size() * sizeof(uint64_t));
+    payload.swap(out);
+    return true;
+}
+
 // adding
 
 bool AssetPackWriter::Contains (const std::string& logicalPath) const {
@@ -341,6 +446,10 @@ bool AssetPackWriter::Add (const std::string& logicalPath, const uint8_t* data, 
     Codec chosen = codec;
     if (!EncodePayload(data, size, chosen, options_.chunkSize, payload, error)) return false;
 
+    const bool sealed = options_.encrypt.enabled;
+    uint32_t segmentSize = 0;
+    if (sealed && !SealPayload(id, size, chosen, payload, segmentSize, error)) return false;
+
     // Part placement. Start a new part when this asset would push the current one past
     // the target, unless the current part is still empty - in which case the asset is
     // simply bigger than the cap and gets a part to itself. Splitting an asset across
@@ -363,14 +472,19 @@ bool AssetPackWriter::Add (const std::string& logicalPath, const uint8_t* data, 
     entry.contentHash  = Hash64(data, static_cast<size_t>(size));
     entry.type         = type;
     entry.codec        = chosen;
-    entry.flags        = flags;
-    entry.chunkSize    = (chosen == Codec::ZstdChunked) ? options_.chunkSize : 0;
+    entry.flags        = flags & ~uint32_t(AssetFlag_Encrypted);
+    entry.chunkSize    = sealed ? segmentSize
+                                : (chosen == Codec::ZstdChunked ? options_.chunkSize : 0);
+    if (sealed) entry.flags |= AssetFlag_Encrypted;
 
-    // A stored asset can be handed to the engine as a mapped pointer and read in
-    // ranges; a whole-frame zstd asset cannot. Marking it here is what lets the
-    // runtime decide whether mip streaming is available without re-deriving it.
-    if (chosen == Codec::None || chosen == Codec::ZstdChunked) entry.flags |= AssetFlag_Streamable;
-    else                                                       entry.flags &= ~uint32_t(AssetFlag_Streamable);
+    // A stored asset can be handed out as a mapped pointer and read in ranges; a
+    // whole-frame zstd asset cannot. Marking it here is what lets the runtime decide
+    // whether mip streaming is available without re-deriving it. A sealed asset keeps
+    // ranged reads (segment by segment) but loses the zero-copy pointer.
+    const bool ranged = (chosen == Codec::None || chosen == Codec::ZstdChunked) &&
+                        (!sealed || segmentSize > 0);
+    if (ranged) entry.flags |= AssetFlag_Streamable;
+    else        entry.flags &= ~uint32_t(AssetFlag_Streamable);
 
     partBuffer_.insert(partBuffer_.end(), payload.begin(), payload.end());
     partBuffer_.resize(static_cast<size_t>(AlignUp(partBuffer_.size())), 0);
@@ -471,7 +585,6 @@ bool AssetPackWriter::WriteIndex (std::string* error) {
 
     StrdHeader head{};
     std::memcpy(head.magic, kStrdMagic, sizeof(head.magic));
-    head.version     = kStrdVersion;
     head.flags       = PackFlag_Verified;
     head.packUuidLo  = options_.uuidLo;
     head.packUuidHi  = options_.uuidHi;
@@ -486,10 +599,38 @@ bool AssetPackWriter::WriteIndex (std::string* error) {
     head.partTableOffset   = cursor; cursor += partTable.size()  * sizeof(StrdPart);
     head.nameHeapOffset    = cursor; cursor += nameHeap.size();
 
+    const bool sealed = options_.encrypt.enabled;
+    if (sealed) {
+        cursor = (cursor + 7) & ~uint64_t(7);
+        head.cryptoOffset = cursor;
+        cursor += sizeof(StrdCrypto);
+        head.version = kStrdVersionEncrypted;
+        head.flags  |= PackFlag_Encrypted;
+    } else {
+        head.version      = kStrdVersionPlain;
+        head.cryptoOffset = 0;
+    }
+    head.appId    = options_.appId;
+    head.familyId = options_.familyId;
+    if (options_.appSpecific) head.flags |= PackFlag_AppSpecific;
+
     head.totalPayloadSize = totalPayload;
     head.buildTimestamp   = options_.buildTimestamp;
     head.indexHash        = 0;
-    head.reserved[0] = head.reserved[1] = head.reserved[2] = 0;
+
+    StrdCrypto crypt{};
+    if (sealed) {
+        std::memcpy(crypt.magic, kCryptMagic, sizeof(crypt.magic));
+        crypt.cipher = static_cast<uint32_t>(CryptCipher::XChaCha20Poly1305);
+        const bool password = passwordKdf_;
+        crypt.kdf          = static_cast<uint32_t>(password ? CryptKdf::Argon2id : CryptKdf::RawKey);
+        crypt.keyId        = options_.encrypt.keyId;
+        crypt.kdfMemoryKiB = password ? options_.encrypt.kdfMemoryKiB : 0;
+        crypt.kdfPasses    = password ? options_.encrypt.kdfPasses : 0;
+        std::memcpy(crypt.salt, salt_, kSaltSize);
+        // Over the header exactly as written, indexHash still zero.
+        seal::KeyCheck(subkey_, head, crypt.keyCheck);
+    }
 
     std::vector<uint8_t> file(static_cast<size_t>(cursor), 0);
     auto blit = [&file](uint64_t at, const void* src, size_t n) {
@@ -500,6 +641,7 @@ bool AssetPackWriter::WriteIndex (std::string* error) {
     blit(head.assetTableOffset,  assetTable.data(), assetTable.size() * sizeof(StrdAsset));
     blit(head.partTableOffset,   partTable.data(),  partTable.size()  * sizeof(StrdPart));
     blit(head.nameHeapOffset,    nameHeap.data(),   nameHeap.size());
+    if (sealed) blit(head.cryptoOffset, &crypt, sizeof(crypt));
 
     // Hash everything past the header, then stamp it in. Reading it back is the first
     // thing AssetPack::Open() does, so a truncated or edited index is refused before
@@ -574,7 +716,7 @@ bool PackDirectory (const std::string& contentDir,
          it != end; it.increment(ec)) {
         if (ec) break;
         if (!it->is_regular_file(ec)) continue;
-        files.push_back(it->path().string());
+        files.push_back(FromPath(it->path()));
     }
     std::sort(files.begin(), files.end());
 
@@ -584,7 +726,7 @@ bool PackDirectory (const std::string& contentDir,
         if (std::find(skipExtensions.begin(), skipExtensions.end(), ext) != skipExtensions.end())
             continue;
 
-        const std::string logical = NormalizePath(fs::relative(p, root, ec).string());
+        const std::string logical = NormalizePath(FromPath(fs::relative(p, root, ec)));
         if (ec || logical.empty()) continue;
 
         if (!writer.AddFile(logical, full, AssetFlag_None, error)) return false;
@@ -595,4 +737,4 @@ bool PackDirectory (const std::string& contentDir,
     return true;
 }
 
-} // namespace st::asset
+} // namespace pk

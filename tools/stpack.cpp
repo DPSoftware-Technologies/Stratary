@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -155,7 +156,46 @@ struct Args {
 // Flags that stand alone; everything else takes the next token as its value.
 bool IsBooleanFlag (const std::string& key) {
     return key == "stored" || key == "aggressive" || key == "strict" ||
-           key == "rebuild-scenes" || key == "assets" || key == "quiet" || key == "verify";
+           key == "rebuild-scenes" || key == "assets" || key == "quiet" || key == "verify" ||
+           key == "specific";
+}
+
+// keys
+// An encrypted pack needs its key both to be written and to be read back. The secret
+// comes from --key-file (64 hex digits, what `packlib keygen` writes), --key, --password
+// or --password-env NAME, and is handed to packlib through a KeyProvider. The tool never
+// stores it anywhere.
+
+struct Secret {
+    bool        any        = false;
+    bool        isPassword = false;
+    uint8_t     key[kKeySize] = {};
+    std::string password;
+    ~Secret () { Wipe(key, sizeof(key)); if (!password.empty()) Wipe(&password[0], password.size()); }
+};
+Secret g_secret;
+
+bool ReadSecret (const struct Args& args, std::string& error);
+
+bool ProvideKey (const KeyRequest& request, KeyReply& reply, void*) {
+    if (!g_secret.any) return false;
+    if (request.kdf == CryptKdf::Argon2id) {
+        if (!g_secret.isPassword) return false;
+        reply.password = g_secret.password;
+    } else {
+        if (g_secret.isPassword) return false;
+        std::memcpy(reply.key, g_secret.key, kKeySize);
+    }
+    return true;
+}
+
+// Open for reading in a TOOL: identity ignored (stpack inspects any project's packs),
+// the key from the command line if one was given.
+bool OpenPack (AssetPack& pack, const std::string& path, std::string* error) {
+    OpenOptions options;
+    options.ignoreAppId = true;
+    options.keyProvider = &ProvideKey;
+    return pack.Open(path, options, error);
 }
 
 Args ParseArgs (int argc, char** argv) {
@@ -184,6 +224,34 @@ Args ParseArgs (int argc, char** argv) {
         }
     }
     return args;
+}
+
+bool ReadSecret (const Args& args, std::string& error) {
+    if (args.Has("password") || args.Has("password-env")) {
+        if (args.Has("password")) {
+            g_secret.password = args.Get("password");
+        } else {
+            const char* v = std::getenv(args.Get("password-env").c_str());
+            if (v == nullptr) { error = "environment variable " + args.Get("password-env") + " is not set"; return false; }
+            g_secret.password = v;
+        }
+        if (g_secret.password.empty()) { error = "empty password"; return false; }
+        g_secret.any = g_secret.isPassword = true;
+        return true;
+    }
+    std::string hex;
+    if (args.Has("key")) {
+        hex = args.Get("key");
+    } else if (args.Has("key-file")) {
+        std::ifstream in(U8Path(args.Get("key-file")));
+        if (!in.is_open()) { error = "cannot read key file " + args.Get("key-file"); return false; }
+        std::getline(in, hex);
+    } else {
+        return true;   // no secret given
+    }
+    if (!KeyFromHex(hex, g_secret.key)) { error = "a key is 64 hex digits (packlib keygen makes one)"; return false; }
+    g_secret.any = true;
+    return true;
 }
 
 void PrintUsage () {
@@ -230,6 +298,14 @@ void PrintUsage () {
         "                can later leave without taking its textures with it\n"
         "  --strict      fail the pack when a passed-through .stsd references a resource\n"
         "                the package does not hold, instead of warning\n"
+        "  --app-id <name>     stamp the pack with this app identity (e.g. dpsoftware.milistry)\n"
+        "  --family-id <name>  ...and this app family (game + server + sequel)\n"
+        "  --specific    only the app / family above may mount the pack (default: generic)\n"
+        "  --key-file <file> | --key <64 hex> | --password <text> | --password-env VAR\n"
+        "                encrypt when packing; decrypt when reading (unpack, scene,\n"
+        "                resources, verify). The game supplies the same key at runtime\n"
+        "                through AppConfig::packKeyProvider\n"
+        "  --key-id N    which of the game's keys this is (default 1)\n"
         "  -q            print nothing but errors\n");
 }
 
@@ -388,6 +464,17 @@ int CommandPack (const Args& args) {
     options.compressionLevel  = static_cast<int>(args.GetUint("level", 9));
     options.forceStored       = args.Has("stored");
     options.aggressive        = args.Has("aggressive");
+    options.appId             = AppIdFromString(args.Get("app-id"));
+    options.familyId          = AppIdFromString(args.Get("family-id"));
+    options.appSpecific       = args.Has("specific");
+    if (options.appSpecific && options.appId == 0 && options.familyId == 0)
+        return Fail("--specific needs --app-id and/or --family-id");
+    if (g_secret.any) {
+        options.encrypt.enabled = true;
+        options.encrypt.keyId   = static_cast<uint32_t>(args.GetUint("key-id", 1));
+        if (g_secret.isPassword) options.encrypt.password = g_secret.password;
+        else                     std::memcpy(options.encrypt.key, g_secret.key, kKeySize);
+    }
 
     SceneWriteOptions sceneOptions;
     sceneOptions.blobCodec        = options.forceStored ? Codec::None : Codec::ZstdChunked;
@@ -730,7 +817,7 @@ int CommandUnpack (const Args& args) {
 
     std::string error;
     AssetPack pack;
-    if (!pack.Open(indexPath, &error)) return Fail(error);
+    if (!OpenPack(pack, indexPath, &error)) return Fail(error);
 
     uint32_t written = 0, rebuilt = 0;
     for (uint32_t i = 0; i < pack.AssetCount(); ++i) {
@@ -789,7 +876,7 @@ int CommandScene (const Args& args) {
     AssetPack pack;
     const AssetPack* packPtr = nullptr;
     if (!packPath.empty()) {
-        if (!pack.Open(packPath, &error)) return Fail(error);
+        if (!OpenPack(pack, packPath, &error)) return Fail(error);
         packPtr = &pack;
         const bool bound = scene.packUuidLo != 0 || scene.packUuidHi != 0;
         if (bound && (scene.packUuidLo != pack.UuidLo() || scene.packUuidHi != pack.UuidHi())) {
@@ -876,7 +963,7 @@ int CommandResources (const Args& args) {
     std::vector<std::unique_ptr<AssetPack>> packs;
     for (const std::string& path : packPaths) {
         auto pack = std::unique_ptr<AssetPack>(new AssetPack());
-        if (!pack->Open(path, &error)) return Fail(error);
+        if (!OpenPack(*pack, path, &error)) return Fail(error);
         packs.push_back(std::move(pack));
     }
 
@@ -946,6 +1033,16 @@ int CommandInfo (const Args& args) {
     std::printf("  pack uuid       %016llx%016llx\n",
                 static_cast<unsigned long long>(pack.UuidHi()),
                 static_cast<unsigned long long>(pack.UuidLo()));
+    std::printf("  format version  %u\n", pack.FormatVersion());
+    std::printf("  identity        %s  app %016llx  family %016llx\n",
+                pack.IsAppSpecific() ? "app-specific" : "generic",
+                static_cast<unsigned long long>(pack.AppId()),
+                static_cast<unsigned long long>(pack.FamilyId()));
+    if (pack.IsEncrypted())
+        std::printf("  encryption      XChaCha20-Poly1305, key id %u, %s\n", pack.KeyId(),
+                    pack.Kdf() == CryptKdf::Argon2id ? "password (Argon2id)" : "raw key");
+    else
+        std::printf("  encryption      none\n");
     std::printf("  assets          %u\n", pack.AssetCount());
     std::printf("  parts           %u\n", pack.PartCount());
     std::printf("  payload         %s\n", FormatBytes(pack.TotalPayloadSize()).c_str());
@@ -1004,7 +1101,7 @@ int CommandVerify (const Args& args) {
 
     std::string error;
     AssetPack pack;
-    if (!pack.Open(path, &error)) return Fail(error);
+    if (!OpenPack(pack, path, &error)) return Fail(error);
 
     // Part hashes first - one sequential read each, and a bad part explains every asset
     // failure that would follow it.
@@ -1036,6 +1133,10 @@ int main (int argc, char** argv) {
 
     const Args args = ParseArgs(argc, argv);
     g_quiet = args.Has("quiet");
+    {
+        std::string error;
+        if (!ReadSecret(args, error)) return Fail(error);
+    }
 
     if (args.command == "pack")   return CommandPack(args);
     if (args.command == "unpack") return CommandUnpack(args);

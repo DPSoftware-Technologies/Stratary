@@ -16,6 +16,20 @@ namespace st::asset {
 
 namespace {
 
+// Stratary's own file types, taught to packlib's extension table once per process.
+// Here because this file is linked into everything that classifies - the game, stpack
+// and the tests - and a static initialiser needs no call site to be forgotten.
+// Function-local table inside packlib, so initialisation order does not matter.
+struct RegisterStrataryTypes {
+    RegisterStrataryTypes () {
+        RegisterExtension("wiscene", AssetType::Model);
+        RegisterExtension("stsd",    AssetType::Scene);
+        RegisterExtension("sttd",    AssetType::Template);
+        RegisterExtension("staod",   AssetType::Animation);
+        RegisterExtension("tp",      AssetType::Script);     // Taipan
+    }
+} g_registerStrataryTypes;
+
 void SetError (std::string* error, const std::string& text) {
     if (error) *error = text;
 }

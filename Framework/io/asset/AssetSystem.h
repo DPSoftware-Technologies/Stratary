@@ -87,6 +87,25 @@ public:
                 std::string* error = nullptr,
                 bool verify = false);
 
+    // Why the last Mount() failed. AppMismatch means the pack is fine but was built
+    // for another application (packlib app-specific packs) - a caller skips it rather
+    // than treating the install as broken.
+    asset::OpenError LastMountError () const { return lastMountError_; }
+
+    // Who this application is, for app-specific packs: pk::AppIdFromString of the
+    // project's app ID (and family ID). st::Run sets it from AppConfig before the
+    // first mount; 0 = no identity, so only generic packs mount.
+    void SetIdentity (uint64_t appId, uint64_t familyId) { appId_ = appId; familyId_ = familyId; }
+    uint64_t AppId    () const { return appId_; }
+    uint64_t FamilyId () const { return familyId_; }
+
+    // Asked for the key of an encrypted pack at Mount(). The game owns key management
+    // (AppConfig::packKeyProvider); without a provider an encrypted pack fails to mount.
+    void SetKeyProvider (asset::KeyProvider provider, void* userdata) {
+        keyProvider_ = provider;
+        keyUserdata_ = userdata;
+    }
+
     void Unmount    (const std::string& strdPath);
     void UnmountAll ();
 
@@ -209,6 +228,12 @@ private:
 
     std::vector<MountEntry> mounts_;
     bool                    installed_ = false;
+
+    uint64_t                appId_       = 0;
+    uint64_t                familyId_    = 0;
+    asset::KeyProvider      keyProvider_ = nullptr;
+    void*                   keyUserdata_ = nullptr;
+    asset::OpenError        lastMountError_ = asset::OpenError::None;
 
     // progress, written from loading threads
     // The counters are atomic so the hot path never takes a lock; only the name does,

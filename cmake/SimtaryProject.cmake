@@ -19,13 +19,17 @@
 #
 # Sets, when the corresponding key is present:
 #   ST_PROJECT_NAME  ST_PROJECT_ORGANIZATION  ST_PROJECT_COPYRIGHT
-#   ST_PROJECT_VERSION  ST_PROJECT_ICON  ST_PROJECT_TARGET_NAME
+#   ST_PROJECT_VERSION  ST_PROJECT_APP_ID  ST_PROJECT_FAMILY_ID
+#   ST_PROJECT_ICON  ST_PROJECT_TARGET_NAME
 
 include_guard(GLOBAL)
 
 # Build the reader once per build tree, then cache its path.
 function(_simtary_descriptor_tool OUT_VAR)
-    if (SIMTARY_DESCRIPTOR_TOOL AND EXISTS "${SIMTARY_DESCRIPTOR_TOOL}")
+    # Rebuilt when its source is newer than the cached binary: a reader from before a
+    # field was added would silently drop that field (or reject its flag).
+    if (SIMTARY_DESCRIPTOR_TOOL AND EXISTS "${SIMTARY_DESCRIPTOR_TOOL}" AND
+        NOT "${SIMTARY_ROOT}/tools/make_project_descriptor.cpp" IS_NEWER_THAN "${SIMTARY_DESCRIPTOR_TOOL}")
         set(${OUT_VAR} "${SIMTARY_DESCRIPTOR_TOOL}" PARENT_SCOPE)
         return()
     endif()
@@ -101,7 +105,7 @@ function(simtary_read_project_descriptor DESCRIPTOR)
     message(STATUS "Simtary: project descriptor '${ST_PROJECT_NAME}' (${DESCRIPTOR})")
 
     # include() lands in this function's scope; hoist to the caller.
-    foreach(_v NAME ORGANIZATION COPYRIGHT VERSION ICON TARGET_NAME)
+    foreach(_v NAME ORGANIZATION COPYRIGHT VERSION APP_ID FAMILY_ID ICON TARGET_NAME)
         if (DEFINED ST_PROJECT_${_v})
             set(ST_PROJECT_${_v} "${ST_PROJECT_${_v}}" PARENT_SCOPE)
         endif()

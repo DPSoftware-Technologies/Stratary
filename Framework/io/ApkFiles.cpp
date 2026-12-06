@@ -12,6 +12,8 @@
 
 #include <cstdio>
 
+#include <packlib/Pack.h>
+
 namespace st::apk {
 
 namespace {
@@ -39,6 +41,11 @@ std::string ToApkName (const std::string& path) {
     }
     return out;
 }
+
+// packlib's map fallback: a pack that is not a file on disk is mapped straight out of
+// the APK (stored uncompressed, so this is a view of the APK, not a copy).
+bool MapFromApk (const std::string& path, const void*& data, uint64_t& size, void*& token);
+void UnmapFromApk (const void* data, uint64_t size, void* token);
 
 } // namespace
 
@@ -69,8 +76,33 @@ bool Init () {
     env->DeleteLocalRef(activity);   // SDL_AndroidGetActivity returns a local reference
 
     printf("ApkFiles: %s (cwd %s)\n", g_manager ? "APK assets available" : "no AssetManager", g_cwd.c_str());
+    if (g_manager != nullptr) pk::SetMapFallback(&MapFromApk, &UnmapFromApk);
     return g_manager != nullptr;
 }
+
+namespace {
+
+bool MapFromApk (const std::string& path, const void*& data, uint64_t& size, void*& token) {
+    View view;
+    if (!Open(path, view) || view.size == 0) {
+        Close(view);
+        return false;
+    }
+    data  = view.data;
+    size  = view.size;
+    token = view.handle;
+    return true;
+}
+
+void UnmapFromApk (const void* data, uint64_t size, void* token) {
+    View view;
+    view.data   = data;
+    view.size   = size;
+    view.handle = token;
+    Close(view);
+}
+
+} // namespace
 
 bool Available () { return g_manager != nullptr; }
 

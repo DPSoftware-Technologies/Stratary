@@ -206,10 +206,10 @@ endfunction()
 
 # simtary_add_app()
 function(simtary_add_app)
-    set(_opts NO_SHADER_WARM NO_CRASH_REPORTER PACK_ASSETS PACK_ONLY MODULE)
+    set(_opts NO_SHADER_WARM NO_CRASH_REPORTER PACK_ASSETS PACK_ONLY PACK_GENERIC MODULE)
     set(_one  NAME ORGANIZATION ICON SOURCE_DIR ASSETS_DIR CONTENT_SUBDIR SCENE_SUBDIR
               RESOURCE_SUBDIR PACK_NAME PACK_PART_SIZE PACK_LEVEL PACK_ON_CONFLICT
-              MODULE_NAME)
+              PACK_KEY_FILE PACK_KEY_ID MODULE_NAME)
     set(_multi EXTRA_SOURCES EXTRA_INCLUDES EXTRA_LIBS EXTENSIONS PLUGINS)
     cmake_parse_arguments(APP "${_opts}" "${_one}" "${_multi}" ${ARGN})
 
@@ -284,6 +284,23 @@ function(simtary_add_app)
     endif()
     if (NOT APP_ORGANIZATION)
         set(APP_ORGANIZATION "DPSoftware")
+    endif()
+
+    # Pack identity (packlib app-specific packs). app_id in the .stpd is chosen once and
+    # never renamed, so renaming the game does not orphan its packs; without one it is
+    # derived from organization.name. The game's packs are app-specific unless
+    # PACK_GENERIC: another app skips them at mount instead of loading them.
+    if (ST_PROJECT_APP_ID)
+        set(_pack_app_id "${ST_PROJECT_APP_ID}")
+    else()
+        string(TOLOWER "${APP_ORGANIZATION}.${APP_NAME}" _pack_app_id)
+        string(REGEX REPLACE "[ \t]+" "-" _pack_app_id "${_pack_app_id}")
+    endif()
+    set(_pack_family_id "${ST_PROJECT_FAMILY_ID}")
+    if (APP_PACK_GENERIC)
+        set(_pack_specific 0)
+    else()
+        set(_pack_specific 1)
     endif()
 
     # Display name is what a player sees (window title, About box, exe metadata); the
@@ -629,6 +646,7 @@ function(simtary_add_app)
     # same headers and flags, which is what the build id at the bottom then asserts.
     set(_app_link_libraries
         Simtary::AppFlags   # exceptions-off / RTTI-off contract, matching the engine
+        packlib             # asset packs (libs/packlib); before Simtary, whose Utility holds its zstd
         Simtary
         SimtaryModelIO      # tinygltf + ufbx, for Framework/io/model (both are C)
         SimtaryScript       # Taipan + its exception-free bridge, for Framework/script
@@ -1162,6 +1180,10 @@ function(simtary_add_app)
         if (NOT APP_PACK_LEVEL)
             set(APP_PACK_LEVEL 9)
         endif()
+        set(_pack_generic_arg "")
+        if (APP_PACK_GENERIC)
+            set(_pack_generic_arg GENERIC)
+        endif()
         simtary_pack_assets(
             TARGET        ${APP_NAME}
             CONTENT_DIR   ${APP_ASSETS_DIR}/${APP_CONTENT_SUBDIR}
@@ -1173,8 +1195,20 @@ function(simtary_add_app)
             NAME          ${APP_PACK_NAME}
             PART_SIZE     ${APP_PACK_PART_SIZE}
             LEVEL         ${APP_PACK_LEVEL}
+            APP_ID        ${_pack_app_id}
+            FAMILY_ID     ${_pack_family_id}
+            KEY_FILE      ${APP_PACK_KEY_FILE}
+            KEY_ID        ${APP_PACK_KEY_ID}
+            ${_pack_generic_arg}
         )
     endif()
+
+    # The identity the game checks app-specific packs against at mount (Framework/stRun.cpp)
+    # and the dev sync stamps its packs with (Framework/dev/DevBuild.cpp).
+    target_compile_definitions(${_framework_target} PRIVATE
+        ST_PACK_APP_ID="${_pack_app_id}"
+        ST_PACK_FAMILY_ID="${_pack_family_id}"
+        ST_PACK_SPECIFIC=${_pack_specific})
 
     # dev build
     # SIMTARY_DEV_BUILD bakes the project's SOURCE asset folders and the packer's path
@@ -1259,9 +1293,9 @@ endfunction()
 # known until the packer has run, and CMake needs one name it can depend on.
 function(simtary_pack_assets)
     set(_one   TARGET CONTENT_DIR SCENE_SRC_DIR NAME PART_SIZE LEVEL PACK_SUBDIR
-               SCENE_SUBDIR ON_CONFLICT MIRROR_DIR)
+               SCENE_SUBDIR ON_CONFLICT MIRROR_DIR APP_ID FAMILY_ID KEY_FILE KEY_ID)
     set(_multi RESOURCE_DIR)
-    cmake_parse_arguments(PACK "" "${_one}" "${_multi}" ${ARGN})
+    cmake_parse_arguments(PACK "GENERIC" "${_one}" "${_multi}" ${ARGN})
 
     if (NOT PACK_TARGET)
         message(FATAL_ERROR "simtary_pack_assets: TARGET is required")
@@ -1353,6 +1387,40 @@ function(simtary_pack_assets)
         set(_shrink_args --max-image-size ${SIMTARY_PACK_MAX_IMAGE_SIZE})
     endif()
 
+    # Identity: stamped always, enforced (--specific) unless GENERIC.
+    set(_ident_args "")
+    if (PACK_APP_ID)
+        list(APPEND _ident_args --app-id ${PACK_APP_ID})
+    endif()
+    if (PACK_FAMILY_ID)
+        list(APPEND _ident_args --family-id ${PACK_FAMILY_ID})
+    endif()
+    if (NOT PACK_GENERIC AND (PACK_APP_ID OR PACK_FAMILY_ID))
+        list(APPEND _ident_args --specific)
+    endif()
+
+    # Encryption: a key FILE, kept out of the repository (packlib keygen --out <file>).
+    # The game must hand the same key back at runtime (AppConfig::packKeyProvider).
+    set(_key_args "")
+    set(_key_deps "")
+    if (PACK_KEY_FILE)
+        if (NOT EXISTS "${PACK_KEY_FILE}")
+            message(FATAL_ERROR "simtary_pack_assets(${PACK_TARGET}): KEY_FILE ${PACK_KEY_FILE} does not exist")
+        endif()
+        set(_key_args --key-file ${PACK_KEY_FILE})
+        if (PACK_KEY_ID)
+            list(APPEND _key_args --key-id ${PACK_KEY_ID})
+        endif()
+        set(_key_deps ${PACK_KEY_FILE})
+        message(STATUS "simtary_pack_assets(${PACK_TARGET}): packs are ENCRYPTED (key ${PACK_KEY_FILE})")
+    endif()
+
+    # The pack's identity and key choice are inputs too: changing them must repack even
+    # when no content file moved. file(CONFIGURE) rewrites only on a real change.
+    set(_pack_settings ${CMAKE_CURRENT_BINARY_DIR}/${PACK_TARGET}_${PACK_NAME}.packsettings)
+    file(CONFIGURE OUTPUT ${_pack_settings} CONTENT "${_ident_args}|${_key_args}\n")
+    list(APPEND _key_deps ${_pack_settings})
+
     add_custom_command(
         OUTPUT ${_stamp}
         COMMAND ${CMAKE_COMMAND} -E make_directory ${_pack_dir}
@@ -1366,8 +1434,10 @@ function(simtary_pack_assets)
                 --part-size ${PACK_PART_SIZE}
                 --level ${PACK_LEVEL}
                 ${_shrink_args}
+                ${_ident_args}
+                ${_key_args}
         COMMAND ${CMAKE_COMMAND} -E touch ${_stamp}
-        DEPENDS ${_pack_inputs} stpack
+        DEPENDS ${_pack_inputs} ${_key_deps} stpack
         COMMENT "Packing ${PACK_TARGET} content -> ${PACK_PACK_SUBDIR}/${PACK_NAME}.strd + .stafp<N>, maps -> ${PACK_SCENE_SUBDIR}/*.stsd"
         VERBATIM
     )
@@ -1396,6 +1466,8 @@ function(simtary_pack_assets)
                 --part-size ${PACK_PART_SIZE}
                 --level ${PACK_LEVEL}
                 ${_shrink_args}
+                ${_ident_args}
+                ${_key_args}
         COMMAND ${CMAKE_COMMAND} -E touch ${_stamp}
         DEPENDS stpack
         COMMENT "Re-packing ${PACK_TARGET} content from scratch"
