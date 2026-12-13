@@ -301,6 +301,12 @@ namespace wi::scene
 		uint32_t rainGeometryOffset = ~0u;
 		uint32_t rainMaterialOffset = ~0u;
 		LightComponent rain_blocker_dummy_light;
+		// SIMTARY: the rain volume the blocker map must cover (render-origin relative, set with
+		//	the rain emitter each update): a top-down map over the WHOLE volume, centred on it,
+		//	instead of a directional-light cascade over the camera frustum's first 30 m, which left
+		//	the sides / behind of the camera unblocked and was ~0.5 m per texel.
+		XMFLOAT3 rain_blocker_center = XMFLOAT3(0, 0, 0);
+		float rain_blocker_half_extent = 0;
 
 		std::atomic<uint32_t> lightmap_request_allocator{ 0 };
 		wi::vector<uint32_t> lightmap_requests;

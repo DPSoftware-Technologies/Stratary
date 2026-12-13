@@ -5461,7 +5461,10 @@ namespace wi::scene
 				wi::renderer::AddDeferredBlockCompression(gradientTex, gradientTexBC);
 				rainMaterial.textures[MaterialComponent::NORMALMAP].resource.SetTexture(gradientTexBC);
 			}
-			//rainMaterial.shadingRate = ShadingRate::RATE_4X4;
+			// SIMTARY: rain drops are thin motion-blurred streaks - shading them per 2x2 pixels (variable
+			//	rate shading, ignored where the GPU has none) is not visible and cuts their pixel cost
+			//	about 4x; full rate made heavy rain the most expensive thing on screen.
+			rainMaterial.shadingRate = ShadingRate::RATE_2X2;
 			TransformComponent transform;
 			transform.scale_local = XMFLOAT3(30, 30, 30);
 			transform.translation_local.x = camera.Eye.x + camera.At.x * 10;
@@ -5470,6 +5473,10 @@ namespace wi::scene
 			transform.UpdateTransform();
 			rainEmitter.UpdateCPU(transform, dt);
 			rain_blocker_dummy_light.cascade_distances[0] = transform.scale_local.x;
+			// The emitter spawns in its unit cube [-1, 1] scaled: the blocker covers that, plus a
+			//	margin for the wind drift over a drop's life.
+			rain_blocker_center = transform.translation_local;
+			rain_blocker_half_extent = transform.scale_local.x + 4.0f;
 
 			ShaderMaterial material;
 			material.init();

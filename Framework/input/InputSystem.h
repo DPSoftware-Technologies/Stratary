@@ -110,6 +110,11 @@ public:
 	// FPS mouse look (single owner of SDL relative-mouse mode)
 	void     SetMouseCaptured(bool captured);
 	bool     IsMouseCaptured() const { return mouseCaptured_; }
+	// The keyboard belongs to the game this frame: the window has focus (or a stream viewer
+	//	is connected) and no ImGui / editor panel owns it. wi::input reads the keyboard with
+	//	no notion of focus, so a raw wi::input::Press() also sees keys typed in OTHER windows -
+	//	gate every raw key read with this (the action maps already are).
+	bool     KeyboardAllowed() const { return !keyboardSuspended_ && !uiInputCaptured_; }
 	XMFLOAT2 MouseDelta() const { return mouseDelta_; } // pixels since last frame (0 when not captured)
 	// Pointer-locked motion from a stream viewer (Framework/stream): added to the next frame's
 	//	delta as if SDL's relative mouse had reported it. Main thread.

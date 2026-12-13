@@ -541,6 +541,9 @@ private:
     // Last dt seen by Update(). Render() needs it to step the editor's own render path,
     // which the engine does not drive because it is not the active path.
     float lastDt_ = 0.0f;
+    // The frame's wheel, taken in ImguiUpdate BEFORE ImGui::Render(): Render ends the ImGui
+    //	frame, which zeroes io.MouseWheel, and the game UI / scene update read it afterwards.
+    float uiWheel_ = 0.0f;
 
     // DevUI + loading state (see the public accessors above).
     bool         devUIVisible_ = true;

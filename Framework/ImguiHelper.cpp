@@ -172,5 +172,6 @@ void st::App::ImguiUpdate() {
     // On top of everything, including while shaders are still compiling.
     RenderLoadingScreen(loading_);
 
+    uiWheel_ = ImGui::GetIO().MouseWheel;   // Render() clears it (see stApp.h)
     ImGui::Render();
 }

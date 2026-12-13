@@ -94,7 +94,7 @@ void WriteSummary(EXCEPTION_POINTERS ep)
 
     const EXCEPTION_RECORD* er = ep.ExceptionRecord;
     SYSTEMTIME now; GetLocalTime(&now);
-    fprintf(lf, "Milistry crashed.\n");
+    fprintf(lf, "%s crashed.\n", g_appName.c_str());
     fprintf(lf, "time: %04d-%02d-%02d %02d:%02d:%02d\n",
             now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
     if (er) {

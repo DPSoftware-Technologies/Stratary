@@ -17,6 +17,7 @@
 #include "scene/CameraManager.h"
 #include "terrain/TerrainSystem.h"
 #include "input/InputComponent.h"
+#include "ui/UISystem.h"
 
 #include "stAudioEngine.h"
 
@@ -155,12 +156,15 @@ private:
         }
 
         const ImGuiIO& io = ImGui::GetIO();
-        if (orbit && !io.WantCaptureMouse) {
+        // Game UI under the pointer (a map being zoomed) owns the wheel and the buttons.
+        if (orbit && !io.WantCaptureMouse && !st::ui::UISystem::Get().PointerOverUI()) {
             if (ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
                 dYaw += io.MouseDelta.x * 0.006f;
                 dPitch += io.MouseDelta.y * 0.004f;
             }
-            if (view == 0) distance = std::clamp(distance - io.MouseWheel, 3.0f, 60.0f);
+            // io.MouseWheel is 0 by now (ImGui::Render() cleared it before the scene update);
+            //	the UI pointer carries the frame's wheel (last frame's, by this point).
+            if (view == 0) distance = std::clamp(distance - st::ui::UISystem::Get().GetPointer().wheel, 3.0f, 60.0f);
         }
 
         const bool looking = std::fabs(dYaw) > 1e-5f || std::fabs(dPitch) > 1e-5f;

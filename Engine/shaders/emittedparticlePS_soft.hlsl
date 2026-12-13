@@ -126,8 +126,24 @@ float4 main(VertextoPixel input) : SV_TARGET
 
 		TiledLighting(surface, lighting, GetFlatTileIndex(pixel));
 
-		color.rgb *= lighting.direct.diffuse + lighting.indirect.diffuse;
-		color.rgb += lighting.indirect.specular;
+		[branch]
+		if (xEmitterOptions & EMITTER_OPTION_BIT_USE_RAIN_BLOCKER)
+		{
+			// SIMTARY: rain. A falling drop is a clear water lens, not a diffuse surface: what reaches
+			//	the eye is a wide-angle (~165 deg) refraction of the environment behind it, plus a sun
+			//	glint (Garg & Nayar, "Photorealistic Rendering of Rain Streaks", SIGGRAPH 2006; drop
+			//	photometry, Columbia CUCS-003-04). So its radiance is the environment average along
+			//	the view ray - the sky probe's most blurred mip (GetAmbient) - and NOT sunlight x an
+			//	albedo: lit that way, drops in a shadow went near black and streaked dark over the
+			//	sunlit ground beneath an aircraft, reading as rain leaking through it.
+			color.rgb *= GetAmbient(-V);
+			color.rgb += lighting.direct.specular;
+		}
+		else
+		{
+			color.rgb *= lighting.direct.diffuse + lighting.indirect.diffuse;
+			color.rgb += lighting.indirect.specular;
+		}
 
 		//color.rgb = float3(unrotated_uv, 0);
 		//color.rgb = float3(input.tex, 0);

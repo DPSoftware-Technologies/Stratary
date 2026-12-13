@@ -1231,6 +1231,37 @@ void EditorBridge::RegisterAll () {
         o.Set("applied", std::move(applied));
         return o;
     });
+    Register("display.standby", "{unfocused?: bool} - the frame-rate cap while the window is unfocused (off for benchmarks driven from a tool); no args: read",
+        [&app](const Value& a, std::string&) {
+        st::DisplaySettings& d = app.Display();
+        if (a.Has("unfocused")) d.standbyOnUnfocus = a["unfocused"].AsBool(d.standbyOnUnfocus);
+        // UpdateStandby restores the applied frame cap on the next frame once the flag is off.
+        Value o = Value::Object();
+        o.Set("unfocused", d.standbyOnUnfocus);
+        o.Set("active", d.StandbyActive());
+        return o;
+    });
+    Register("weather.set", "{preset?: Clear|Fair|Cloudy|Overcast|Rain|Storm|Fog, rain?: 0..1, blend?: s} - the day/night weather; no args: read",
+        [S](const Value& a, std::string& err) {
+        st::DayNight& day = st::DayNight::Get();
+        if (a.Has("preset")) {
+            const std::string name = a["preset"].AsString();
+            int found = -1;
+            for (int i = 0; i < int(st::WeatherPreset::Count); ++i)
+                if (name == st::ToString(st::WeatherPreset(i))) found = i;
+            if (found < 0) { err = "unknown preset: " + name; return Value(); }
+            day.SetWeather(st::WeatherPreset(found), a["blend"].AsFloat(0.0f));
+        }
+        if (a.Has("rain")) {
+            st::WeatherState w = day.Weather();
+            w.rain = std::clamp(a["rain"].AsFloat(w.rain), 0.0f, 1.0f);
+            day.SetWeather(w, a["blend"].AsFloat(0.0f));
+        }
+        Value o = Value::Object();
+        o.Set("rain", day.Weather().rain);
+        o.Set("applied_rain_amount", S().weather.rain_amount);
+        return o;
+    });
     Register("gpu.memory", "{top=20, category?: textures|render_targets|depth_stencil|storage_textures|geometry|buffers|alias_tile_pools|staging|accel_structures, budget_mb?: cap (0 = off)} -> video memory per category + largest resources (MB)",
         [](const Value& a, std::string& err) {
         st::render::Renderer& r = st::render::Get();

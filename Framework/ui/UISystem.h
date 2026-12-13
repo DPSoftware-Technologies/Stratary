@@ -64,6 +64,9 @@ public:
     static UISystem& Get ();
 
     void SetPointer (const Pointer& pointer) { pointer_ = pointer; }
+    // The pointer this frame, in game image pixels - for UI that reads the position itself
+    //	(a map that pans and zooms), compared against an element's `_pixels`.
+    const Pointer& GetPointer () const { return pointer_; }
     void Update (wi::scene::Scene& scene, float dt, XMUINT2 targetSize, bool interactive);
     // World canvases into their own targets, then the screen canvases onto `target` (the
     //	game's final image, render::Renderer::GameImage(); null skips them).

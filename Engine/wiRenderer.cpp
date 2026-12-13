@@ -3094,6 +3094,29 @@ inline void CreateDirLightShadowCams(const LightComponent& light, CameraComponen
 	}
 
 }
+// SIMTARY: the rain blocker's top-down orthographic camera over the rain volume (see
+//	Scene::rain_blocker_center). Looks straight down (-Y), snapped to its texel grid so the map
+//	does not shimmer as the camera moves; reversed Z like every shadow camera here.
+inline void CreateRainBlockerCam(const XMFLOAT3& center, float halfExtent, const wi::rectpacker::Rect& shadow_rect, SHCAM& shcam)
+{
+	const XMVECTOR to = XMVectorSet(0, -1, 0, 0);
+	const XMVECTOR up = XMVectorSet(0, 0, 1, 0);
+	const XMMATRIX lightView = XMMatrixLookToLH(XMVectorZero(), to, up);
+	XMFLOAT3 c;
+	XMStoreFloat3(&c, XMVector3Transform(XMLoadFloat3(&center), lightView));
+	const float texel = (2.0f * halfExtent) / float(std::max(1, shadow_rect.w));
+	const float cx = std::floor(c.x / texel) * texel;
+	const float cy = std::floor(c.y / texel) * texel;
+	// Depth: a roof far above the drops still blocks them; 16-bit over 2 km = 3 cm steps.
+	const float depthHalf = 1000.0f;
+	const XMMATRIX lightProjection = XMMatrixOrthographicOffCenterLH(
+		cx - halfExtent, cx + halfExtent, cy - halfExtent, cy + halfExtent,
+		c.z + depthHalf, c.z - depthHalf); // reversed Z
+	shcam.view = lightView;
+	shcam.projection = lightProjection;
+	shcam.view_projection = XMMatrixMultiply(lightView, lightProjection);
+	shcam.frustum.Create(shcam.view_projection);
+}
 inline void CreateCubemapCameras(const XMFLOAT3& position, float zNearP, float zFarP, SHCAM* shcams, size_t shcam_count)
 {
 	assert(shcam_count == 6);
@@ -4028,7 +4051,9 @@ void UpdateVisibility(Visibility& vis)
 				// Rain blocker:
 				wi::rectpacker::Rect rect = {};
 				rect.id = -1;
-				rect.w = rect.h = 128;
+				// SIMTARY: 1024 over the ~68 m rain volume = ~7 cm per texel (was 128 over the
+				//	frustum slice, ~0.5 m: thin roofs and cabin edges fell between texels).
+				rect.w = rect.h = 1024;
 				vis.shadow_packer.add_rect(rect);
 			}
 			for (uint32_t lightIndex : vis.visibleLights)
@@ -4322,7 +4347,7 @@ void UpdatePerFrameData(
 			float(vis.rain_blocker_shadow_rect.y) / float(shadowMapAtlas.desc.height)
 		);
 		SHCAM shcam;
-		CreateDirLightShadowCams(vis.scene->rain_blocker_dummy_light, *vis.camera, &shcam, 1, vis.rain_blocker_shadow_rect);
+		CreateRainBlockerCam(vis.scene->rain_blocker_center, vis.scene->rain_blocker_half_extent, vis.rain_blocker_shadow_rect, shcam);
 		XMStoreFloat4x4(&frameCB.rain_blocker_matrix, shcam.view_projection);
 		XMStoreFloat4x4(&frameCB.rain_blocker_matrix_inverse, XMMatrixInverse(nullptr, shcam.view_projection));
 	}
@@ -6144,13 +6169,12 @@ void DrawSoftParticles(
 		}
 	}
 
-	if (distortion && vis.scene->weather.rain_amount > 0)
-	{
-		// Draw with distortion shader override:
-		EmittedParticleSystem::PARTICLESHADERTYPE shader = EmittedParticleSystem::PARTICLESHADERTYPE::SOFT_DISTORTION;
-		vis.scene->rainEmitter.Draw(vis.scene->rainMaterial, cmd, &shader);
-	}
-	else if (!distortion && vis.scene->weather.rain_amount > 0)
+	// SIMTARY: no rain in the distortion (refraction) pass. It offset the screen image behind every
+	//	streak along the streak, which smeared whatever was there - an aircraft, its shadow, the
+	//	ground - downward like it was dripping. A real drop does not drag the pixels next to it: it
+	//	shows a wide-angle image of the environment, which the lit pass now draws (Garg & Nayar,
+	//	emittedparticlePS_soft.hlsl). It also saves drawing every drop a second time.
+	if (!distortion && vis.scene->weather.rain_amount > 0)
 	{
 		// Draw normally
 		vis.scene->rainEmitter.Draw(vis.scene->rainMaterial, cmd);
@@ -7365,7 +7389,7 @@ void DrawShadowmaps(
 	if (vis.scene->weather.rain_amount > 0)
 	{
 		SHCAM shcam;
-		CreateDirLightShadowCams(vis.scene->rain_blocker_dummy_light, *vis.camera, &shcam, 1, vis.rain_blocker_shadow_rect);
+		CreateRainBlockerCam(vis.scene->rain_blocker_center, vis.scene->rain_blocker_half_extent, vis.rain_blocker_shadow_rect, shcam);
 
 		renderQueue.init();
 		for (size_t i = 0; i < vis.scene->aabb_objects.size(); ++i)

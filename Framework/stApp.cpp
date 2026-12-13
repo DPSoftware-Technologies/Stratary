@@ -927,7 +927,7 @@ void st::App::UpdateGameUI(float dt, bool editing) {
     const ImGuiIO& io = ImGui::GetIO();
     st::ui::Pointer p;
     p.down = io.MouseDown[0];
-    p.wheel = io.MouseWheel;
+    p.wheel = uiWheel_;   // io.MouseWheel is already 0 here: ImGui::Render() cleared it
     if (!st::InputSystem::Get().IsMouseCaptured() && size.x > 0 && size.y > 0) {
         if (editor_.IsEnabled()) {
             ImVec2 pos, extent;
